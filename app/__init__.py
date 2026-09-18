@@ -1,0 +1,2 @@
+"""Scheduler bot package."""
+

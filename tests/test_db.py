@@ -1,0 +1,66 @@
+from app.db import Database, SignupConflictError
+
+
+def create_db(tmp_path):
+    db = Database(tmp_path / "bot.sqlite3")
+    db.init_schema()
+    return db
+
+
+def add_user(db, user_id, first="Иван", last="Петров", admin=False):
+    db.create_pending_user(user_id, f"user{user_id}", first, last)
+    db.approve_user(user_id)
+    if admin:
+        db.set_admin(user_id, True)
+    return db.get_user(user_id)
+
+
+def test_schema_creation_is_idempotent(tmp_path):
+    db = create_db(tmp_path)
+
+    db.init_schema()
+
+    assert db.get_user(1) is None
+
+
+def test_signup_conflict_rejects_occupied_role(tmp_path):
+    db = create_db(tmp_path)
+    add_user(db, 1)
+    add_user(db, 2)
+    db.assign_signup("2026-09-06", "svc_0", "админ", 1)
+
+    try:
+        db.assign_signup("2026-09-06", "svc_0", "админ", 2)
+    except SignupConflictError:
+        pass
+    else:
+        raise AssertionError("expected SignupConflictError")
+
+    signups = db.get_signups_for_occurrence("2026-09-06", "svc_0")
+    assert signups["админ"]["telegram_id"] == 1
+
+
+def test_user_can_remove_own_signup(tmp_path):
+    db = create_db(tmp_path)
+    add_user(db, 1)
+    db.assign_signup("2026-09-06", "svc_0", "админ", 1)
+
+    removed = db.remove_signup_by_user("2026-09-06", "svc_0", 1)
+
+    assert removed == 1
+    assert db.get_signups_for_occurrence("2026-09-06", "svc_0") == {}
+
+
+def test_admin_edit_can_clear_and_assign_existing_user(tmp_path):
+    db = create_db(tmp_path)
+    add_user(db, 1)
+    db.admin_assign_signup("2026-09-06", "svc_0", "админ", 1)
+    db.admin_assign_signup("2026-09-06", "svc_0", "помощник", 1)
+
+    signups = db.get_signups_for_occurrence("2026-09-06", "svc_0")
+    assert signups["помощник"]["telegram_id"] == 1
+    assert "админ" not in signups
+
+    removed = db.admin_clear_signup("2026-09-06", "svc_0", "помощник")
+    assert removed == 1
+    assert db.get_signups_for_occurrence("2026-09-06", "svc_0") == {}

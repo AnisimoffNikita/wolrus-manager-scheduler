@@ -1,0 +1,14 @@
+bot_token: "TOKEN"
+root_admin_id:
+database_path: "bot.sqlite3"
+log_level: "INFO"
+timezone: Europe/Moscow
+
+service:
+  - name: "4.0"
+    day: 7
+    times:
+      - "17:30"
+    roles:
+      - админ
+      - помощник
