@@ -5,6 +5,7 @@ import logging
 from telegram import Update
 from telegram.ext import Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
+from app.commands import set_base_commands, sync_known_user_commands
 from app.config import BotConfig, load_config
 from app.db import Database
 from app.handlers import BotHandlers
@@ -20,15 +21,22 @@ def build_application(config: BotConfig) -> Application:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
 
-    app = ApplicationBuilder().token(config.bot_token).build()
-
     if config.root_admin_id is None:
+        async def post_init(application: Application) -> None:
+            await set_base_commands(application.bot)
+
+        app = ApplicationBuilder().token(config.bot_token).post_init(post_init).build()
         LOGGER.warning("root_admin_id is not set in config.yaml. Bot runs in bootstrap mode.")
         app.add_handler(MessageHandler(filters.ALL, bootstrap_logger))
         return app
 
     db = Database(config.database_path)
     db.init_schema()
+
+    async def post_init(application: Application) -> None:
+        await sync_known_user_commands(application.bot, db, config.root_admin_id)
+
+    app = ApplicationBuilder().token(config.bot_token).post_init(post_init).build()
     handlers = BotHandlers(db=db, config=config, root_admin_id=config.root_admin_id)
 
     app.add_handler(CommandHandler("start", handlers.start_command))

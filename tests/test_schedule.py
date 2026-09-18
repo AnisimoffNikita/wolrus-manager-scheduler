@@ -73,6 +73,6 @@ def test_schedule_text_marks_free_and_filled_roles():
     )
 
     assert "<b>6 сентября</b>" in text
-    assert "<b>4.0 &lt;Павел&gt;</b>" in text
+    assert "<b>4.0 Павел</b>" in text
     assert "админ: Иван Петров, @ivan" in text
     assert "помощник: свободно" in text

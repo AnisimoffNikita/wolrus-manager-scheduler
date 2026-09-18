@@ -79,7 +79,7 @@ def format_short_date(value: date) -> str:
 def occurrence_title(occurrence: Occurrence, preacher: str | None = None) -> str:
     title = occurrence.service.name
     if preacher:
-        title = f"{title} <{preacher}>"
+        title = f"{title} {preacher}"
     return title
 
 
@@ -136,4 +136,3 @@ def format_schedule_text(
                 lines.append(f"{escape(role)}: {escape(format_user(signup))}")
 
     return "\n".join(lines)
-

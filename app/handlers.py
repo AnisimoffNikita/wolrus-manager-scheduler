@@ -10,6 +10,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
+from app.commands import set_commands_for_user
 from app.config import BotConfig
 from app.db import Database, SignupConflictError
 from app.keyboards import occurrence_keyboard, pager_buttons
@@ -53,7 +54,8 @@ class BotHandlers:
             return
 
         if self._is_root(profile.telegram_id):
-            self.db.ensure_root_user(profile.telegram_id, profile.username, profile.first_name, profile.last_name)
+            user = self.db.ensure_root_user(profile.telegram_id, profile.username, profile.first_name, profile.last_name)
+            await set_commands_for_user(context.bot, user, self.root_admin_id)
             await update.effective_message.reply_text("Root admin активирован. Можно пользоваться админскими командами.")
             return
 
@@ -219,7 +221,7 @@ class BotHandlers:
             return
 
         if action == "act" and len(parts) == 6:
-            await self._handle_user_action(query, parts[2], parts[3], int(parts[4]), int(parts[5]))
+            await self._handle_user_action(query, context, parts[2], parts[3], int(parts[4]), int(parts[5]))
             return
 
     async def subscribe_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -360,9 +362,11 @@ class BotHandlers:
         if action == "a":
             if target["status"] == "pending":
                 target = self.db.approve_user(target_id) or target
+            await set_commands_for_user(context.bot, target, self.root_admin_id)
             text = approval_done_text(target, "одобрен")
         elif action == "b":
             target = self.db.block_user(target_id) or target
+            await set_commands_for_user(context.bot, target, self.root_admin_id)
             text = approval_done_text(target, "заблокирован")
         else:
             return
@@ -549,7 +553,7 @@ class BotHandlers:
         rows.append([InlineKeyboardButton("Назад", callback_data=f"u:l:{kind}:{page}")])
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
-    async def _handle_user_action(self, query: Any, action: str, kind: str, user_id: int, page: int) -> None:
+    async def _handle_user_action(self, query: Any, context: ContextTypes.DEFAULT_TYPE, action: str, kind: str, user_id: int, page: int) -> None:
         if self._is_root(user_id) and action in {"block", "remove_admin"}:
             await query.edit_message_text("Root admin нельзя заблокировать или разжаловать.")
             return
@@ -570,6 +574,7 @@ class BotHandlers:
         if not user:
             await query.edit_message_text("Пользователь не найден.")
             return
+        await set_commands_for_user(context.bot, user, self.root_admin_id)
         text, keyboard = self._build_user_detail(kind, user, page)
         await query.edit_message_text(text, reply_markup=keyboard)
 
