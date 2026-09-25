@@ -13,6 +13,7 @@ from telegram.ext import ContextTypes
 from app.commands import set_commands_for_user
 from app.config import BotConfig
 from app.db import Database, SignupConflictError
+from app.docs import START_HELP_TEXT, USER_DOC_TEXT
 from app.keyboards import occurrence_keyboard, pager_buttons
 from app.schedule import (
     Occurrence,
@@ -65,15 +66,15 @@ class BotHandlers:
             return
         if user and user["status"] == "approved":
             self.db.update_seen_profile(profile.telegram_id, profile.username)
-            await update.effective_message.reply_text("Вы уже зарегистрированы.")
+            await update.effective_message.reply_text("Вы уже зарегистрированы. Инструкция доступна по /docs.")
             return
         if user and user["status"] == "pending":
             self.db.update_seen_profile(profile.telegram_id, profile.username)
-            await update.effective_message.reply_text("Заявка уже отправлена. Дождитесь одобрения администратора.")
+            await update.effective_message.reply_text("Заявка уже отправлена. Дождитесь одобрения администратора.\n\nИнструкция доступна по /docs.")
             return
 
         context.user_data["awaiting"] = "registration_name"
-        await update.effective_message.reply_text("Введите имя и фамилию одним сообщением.")
+        await update.effective_message.reply_text(START_HELP_TEXT)
 
     async def text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_private(update):
@@ -91,7 +92,19 @@ class BotHandlers:
         if user and self._is_blocked(user.telegram_id):
             await update.effective_message.reply_text("Доступ заблокирован.")
             return
-        await update.effective_message.reply_text("Используйте /start, /schedule или /serve.")
+        await update.effective_message.reply_text("Используйте /start, /docs, /schedule или /serve.")
+
+    async def docs_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_private(update):
+            await update.effective_message.reply_text("Инструкция доступна в личном чате с ботом.")
+            return
+
+        profile = self._profile_from_update(update)
+        if profile and self._is_blocked(profile.telegram_id):
+            await update.effective_message.reply_text("Доступ заблокирован.")
+            return
+
+        await update.effective_message.reply_text(USER_DOC_TEXT)
 
     async def schedule_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         profile = self._profile_from_update(update)
@@ -118,7 +131,7 @@ class BotHandlers:
         preachers = self.db.get_preachers(occurrences)
         await update.effective_message.reply_text(
             "Выберите собрание:",
-            reply_markup=occurrence_keyboard(occurrences, "s:o", preachers),
+            reply_markup=occurrence_keyboard(occurrences, "s:o", preachers, group_by_week=True),
         )
 
     async def serve_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -159,12 +172,13 @@ class BotHandlers:
                 self.db.assign_signup(occurrence.date_key, occurrence.service_key, role, int(user["telegram_id"]))
             except SignupConflictError:
                 await query.answer("Эта роль уже занята.", show_alert=True)
+                await query.edit_message_text("Эта роль уже занята. Откройте /serve заново.")
             else:
                 await self._notify_schedule_change(
                     context,
                     f"{format_user(user)} отметил(ся) на {role}: {self._plain_occurrence_title(occurrence)}",
                 )
-            await self._show_serve_roles(query, occurrence, int(user["telegram_id"]))
+                await query.edit_message_text(f"Готово: {role} на {self._plain_occurrence_title(occurrence)}.")
             return
 
         if action == "u" and len(parts) == 4:
@@ -181,7 +195,9 @@ class BotHandlers:
                     context,
                     f"{format_user(user)} снял(а) отметку: {self._plain_occurrence_title(occurrence)}",
                 )
-            await self._show_serve_roles(query, occurrence, int(user["telegram_id"]))
+                await query.edit_message_text(f"Отметка снята: {self._plain_occurrence_title(occurrence)}.")
+            else:
+                await query.edit_message_text("Активной отметки не найдено. Откройте /serve заново.")
             return
 
     async def users_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -245,7 +261,7 @@ class BotHandlers:
         preachers = self.db.get_preachers(occurrences)
         await update.effective_message.reply_text(
             "Выберите собрание для проповедника:",
-            reply_markup=occurrence_keyboard(occurrences, "pre:s", preachers),
+            reply_markup=occurrence_keyboard(occurrences, "pre:s", preachers, group_by_week=True),
         )
 
     async def preacher_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -278,7 +294,7 @@ class BotHandlers:
         preachers = self.db.get_preachers(occurrences)
         await update.effective_message.reply_text(
             "Выберите собрание для редактирования:",
-            reply_markup=occurrence_keyboard(occurrences, "ed:o", preachers),
+            reply_markup=occurrence_keyboard(occurrences, "ed:o", preachers, group_by_week=True),
         )
 
     async def edit_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -362,6 +378,7 @@ class BotHandlers:
         if action == "a":
             if target["status"] == "pending":
                 target = self.db.approve_user(target_id) or target
+                await self._notify_user_approved(context, target)
             await set_commands_for_user(context.bot, target, self.root_admin_id)
             text = approval_done_text(target, "одобрен")
         elif action == "b":
@@ -558,7 +575,12 @@ class BotHandlers:
             await query.edit_message_text("Root admin нельзя заблокировать или разжаловать.")
             return
         if action == "approve":
+            before = self.db.get_user(user_id)
             self.db.approve_user(user_id)
+            if before and before["status"] == "pending":
+                approved_user = self.db.get_user(user_id)
+                if approved_user:
+                    await self._notify_user_approved(context, approved_user)
         elif action == "make_admin":
             self.db.set_admin(user_id, True)
         elif action == "remove_admin":
@@ -621,6 +643,12 @@ class BotHandlers:
                 await context.bot.send_message(user_id, text)
             except TelegramError:
                 LOGGER.exception("Failed to send schedule notification to %s", user_id)
+
+    async def _notify_user_approved(self, context: ContextTypes.DEFAULT_TYPE, user: dict) -> None:
+        try:
+            await context.bot.send_message(int(user["telegram_id"]), "Ваша заявка одобрена. Теперь можно пользоваться /docs, /schedule и /serve.")
+        except TelegramError:
+            LOGGER.exception("Failed to send approval notification to user %s", user["telegram_id"])
 
     async def _require_approved_private(self, update: Update) -> dict | None:
         if not self._is_private(update):

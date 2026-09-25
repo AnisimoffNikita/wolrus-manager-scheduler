@@ -40,6 +40,7 @@ def build_application(config: BotConfig) -> Application:
     handlers = BotHandlers(db=db, config=config, root_admin_id=config.root_admin_id)
 
     app.add_handler(CommandHandler("start", handlers.start_command))
+    app.add_handler(CommandHandler("docs", handlers.docs_command))
     app.add_handler(CommandHandler("schedule", handlers.schedule_command))
     app.add_handler(CommandHandler("serve", handlers.serve_command))
     app.add_handler(CommandHandler("users", handlers.users_command))

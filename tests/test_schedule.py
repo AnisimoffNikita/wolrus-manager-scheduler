@@ -74,5 +74,34 @@ def test_schedule_text_marks_free_and_filled_roles():
 
     assert "<b>6 сентября</b>" in text
     assert "<b>4.0 Павел</b>" in text
-    assert "админ: Иван Петров, @ivan" in text
+    assert "админ: <u>Иван Петров</u> @ivan" in text
     assert "помощник: свободно" in text
+
+
+def test_schedule_text_groups_multiple_services_by_week():
+    config = BotConfig(
+        bot_token="token",
+        timezone="Europe/Moscow",
+        services=(
+            service("svc_0", "СБ", 6, order=0),
+            service("svc_1", "ВС", 7, order=1),
+        ),
+    )
+    occurrences = next_occurrences(config, today=date(2026, 9, 1))[:2]
+    text = format_schedule_text(
+        occurrences,
+        {
+            (occurrences[1].date_key, occurrences[1].service_key, "админ"): {
+                "telegram_id": 1,
+                "first_name": "Мария",
+                "last_name": "Анисимова",
+                "username": "maria",
+            }
+        },
+        {(occurrences[1].date_key, occurrences[1].service_key): "Павел"},
+    )
+
+    assert "<b>5-6 сентября</b>" not in text
+    assert "<b>5 сентября, СБ</b>" in text
+    assert "<b>6 сентября, ВС Павел</b>" in text
+    assert "админ: <u>Мария Анисимова</u> @maria" in text

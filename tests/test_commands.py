@@ -40,7 +40,7 @@ def test_set_base_commands_sets_private_and_group_scopes():
 
     asyncio.run(set_base_commands(bot))
 
-    assert [commands for commands, _scope in bot.commands] == [("start",), ("schedule",)]
+    assert [commands for commands, _scope in bot.commands] == [("start", "docs"), ("schedule",)]
 
 
 def test_set_commands_for_user_uses_chat_scope():
@@ -50,6 +50,5 @@ def test_set_commands_for_user_uses_chat_scope():
     asyncio.run(set_commands_for_user(bot, user, root_admin_id=100))
 
     commands, scope = bot.commands[0]
-    assert commands == ("schedule", "serve")
+    assert commands == ("docs", "schedule", "serve")
     assert scope.chat_id == 1
-

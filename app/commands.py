@@ -13,14 +13,17 @@ LOGGER = logging.getLogger(__name__)
 
 PRIVATE_DEFAULT_COMMANDS = (
     BotCommand("start", "регистрация"),
+    BotCommand("docs", "инструкция"),
 )
 
 USER_COMMANDS = (
+    BotCommand("docs", "инструкция"),
     BotCommand("schedule", "расписание"),
     BotCommand("serve", "отметиться на служение"),
 )
 
 ADMIN_COMMANDS = (
+    BotCommand("docs", "инструкция"),
     BotCommand("schedule", "расписание"),
     BotCommand("serve", "отметиться на служение"),
     BotCommand("users", "пользователи"),
@@ -93,4 +96,3 @@ async def _safe_set_my_commands(bot, commands: tuple[BotCommand, ...], *, scope,
         await bot.set_my_commands(commands, scope=scope)
     except TelegramError:
         LOGGER.exception("Failed to set %s", label)
-

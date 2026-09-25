@@ -111,17 +111,32 @@ def format_user_short(row: Mapping[str, object] | None) -> str:
     return full_name or f"id {row.get('telegram_id') or row.get('user_id')}"
 
 
+def format_user_html(row: Mapping[str, object] | None) -> str:
+    if not row:
+        return "свободно"
+
+    full_name = escape(format_user_short(row))
+    username = str(row.get("username") or "").strip()
+    if username:
+        return f"<u>{full_name}</u> @{escape(username)}"
+    return f"<u>{full_name}</u>"
+
+
 def format_schedule_text(
     occurrences: Iterable[Occurrence],
     signups: Mapping[tuple[str, str, str], Mapping[str, object]],
     preachers: Mapping[tuple[str, str], str],
 ) -> str:
+    occurrences = sorted(occurrences, key=lambda item: (item.service_date, item.service.order))
     grouped: dict[date, list[Occurrence]] = defaultdict(list)
     for occurrence in occurrences:
         grouped[occurrence.service_date].append(occurrence)
 
     if not grouped:
         return "Расписание пока пустое."
+
+    if _should_group_by_week(occurrences):
+        return _format_weekly_schedule_text(occurrences, signups, preachers)
 
     lines: list[str] = []
     for service_date in sorted(grouped):
@@ -133,6 +148,42 @@ def format_schedule_text(
             lines.append(f"<b>{escape(occurrence_title(occurrence, preacher))}</b>")
             for role in occurrence.service.roles:
                 signup = signups.get((occurrence.date_key, occurrence.service_key, role))
-                lines.append(f"{escape(role)}: {escape(format_user(signup))}")
+                lines.append(f"{escape(role)}: {format_user_html(signup)}")
 
     return "\n".join(lines)
+
+
+def _should_group_by_week(occurrences: list[Occurrence]) -> bool:
+    weeks: dict[date, list[Occurrence]] = defaultdict(list)
+    for occurrence in occurrences:
+        weeks[_week_start(occurrence.service_date)].append(occurrence)
+    return any(len(items) > 1 for items in weeks.values())
+
+
+def _format_weekly_schedule_text(
+    occurrences: list[Occurrence],
+    signups: Mapping[tuple[str, str, str], Mapping[str, object]],
+    preachers: Mapping[tuple[str, str], str],
+) -> str:
+    weeks: dict[date, list[Occurrence]] = defaultdict(list)
+    for occurrence in occurrences:
+        weeks[_week_start(occurrence.service_date)].append(occurrence)
+
+    lines: list[str] = []
+    for week_start in sorted(weeks):
+        week_occurrences = sorted(weeks[week_start], key=lambda item: (item.service_date, item.service.order))
+        if lines:
+            lines.append("")
+
+        for occurrence in week_occurrences:
+            preacher = preachers.get((occurrence.date_key, occurrence.service_key))
+            lines.append(f"<b>{escape(format_russian_date(occurrence.service_date))}, {escape(occurrence_title(occurrence, preacher))}</b>")
+            for role in occurrence.service.roles:
+                signup = signups.get((occurrence.date_key, occurrence.service_key, role))
+                lines.append(f"{escape(role)}: {format_user_html(signup)}")
+
+    return "\n".join(lines)
+
+
+def _week_start(value: date) -> date:
+    return value - timedelta(days=value.isoweekday() - 1)
