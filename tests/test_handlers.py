@@ -3,6 +3,7 @@ import asyncio
 from app.config import BotConfig, ServiceTemplate
 from app.db import Database
 from app.handlers import BotHandlers
+from app.schedule import format_short_date, next_occurrences
 
 
 class FakeUser:
@@ -14,8 +15,10 @@ class FakeUser:
 
 
 class FakeChat:
-    def __init__(self, chat_type="private"):
+    def __init__(self, chat_type="private", chat_id=1, title=None):
         self.type = chat_type
+        self.id = chat_id
+        self.title = title
 
 
 class FakeMessage:
@@ -172,15 +175,16 @@ def test_serve_signup_removes_inline_menu_after_success(tmp_path):
     handlers, db = make_handlers(tmp_path)
     db.create_pending_user(200, "user", "Иван", "Петров")
     db.approve_user(200)
-    query = FakeQuery("s:r:2026-09-20:svc_0:0", FakeUser(200, "user"))
+    occurrence = next_occurrences(handlers.config)[0]
+    query = FakeQuery(f"s:r:{occurrence.date_key}:{occurrence.service_key}:0", FakeUser(200, "user"))
     update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
     context = FakeContext()
 
     asyncio.run(handlers.serve_callback(update, context))
 
-    assert db.get_signups_for_occurrence("2026-09-20", "svc_0")["админ"]["telegram_id"] == 200
+    assert db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key)["админ"]["telegram_id"] == 200
     text, kwargs = query.edits[-1]
-    assert text == "Готово: админ на 20.09 4.0."
+    assert text == f"Готово: админ на {format_short_date(occurrence.service_date)} 4.0."
     assert "reply_markup" not in kwargs
 
 
@@ -188,16 +192,17 @@ def test_serve_unserve_removes_inline_menu_after_success(tmp_path):
     handlers, db = make_handlers(tmp_path)
     db.create_pending_user(200, "user", "Иван", "Петров")
     db.approve_user(200)
-    db.assign_signup("2026-09-20", "svc_0", "админ", 200)
-    query = FakeQuery("s:u:2026-09-20:svc_0", FakeUser(200, "user"))
+    occurrence = next_occurrences(handlers.config)[0]
+    db.assign_signup(occurrence.date_key, occurrence.service_key, "админ", 200)
+    query = FakeQuery(f"s:u:{occurrence.date_key}:{occurrence.service_key}", FakeUser(200, "user"))
     update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
     context = FakeContext()
 
     asyncio.run(handlers.serve_callback(update, context))
 
-    assert db.get_signups_for_occurrence("2026-09-20", "svc_0") == {}
+    assert db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key) == {}
     text, kwargs = query.edits[-1]
-    assert text == "Отметка снята: 20.09 4.0."
+    assert text == f"Отметка снята: {format_short_date(occurrence.service_date)} 4.0."
     assert "reply_markup" not in kwargs
 
 
@@ -305,3 +310,106 @@ def test_users_menu_approve_notifies_user(tmp_path):
 
     assert db.get_user(200)["status"] == "approved"
     assert context.bot.sent == [(200, "Ваша заявка одобрена. Теперь можно пользоваться /docs, /schedule и /serve.", {})]
+
+
+def test_bot_admin_can_subscribe_group_chat(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "admin", "Анна", "Админ")
+    db.approve_user(200)
+    db.set_admin(200, True)
+    message = FakeMessage("/subscribe")
+    update = FakeUpdate(FakeUser(200, "admin"), FakeChat("supergroup", -100, "Служение"), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.subscribe_command(update, context))
+
+    assert db.list_group_subscribers() == [-100]
+    assert message.replies == [("text", "Ок, чат подписан.", {})]
+
+
+def test_root_admin_can_subscribe_group_chat_without_user_row(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    message = FakeMessage("/subscribe")
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat("group", -101, "Root group"), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.subscribe_command(update, context))
+
+    assert db.list_group_subscribers() == [-101]
+    assert message.replies == [("text", "Ок, чат подписан.", {})]
+
+
+def test_non_bot_admin_group_subscribe_and_unsubscribe_are_silent(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "user", "Иван", "Петров")
+    db.approve_user(200)
+    subscribe_message = FakeMessage("/subscribe")
+    subscribe_update = FakeUpdate(FakeUser(200, "user"), FakeChat("group", -100, "Group"), message=subscribe_message)
+    context = FakeContext()
+
+    asyncio.run(handlers.subscribe_command(subscribe_update, context))
+
+    assert db.list_group_subscribers() == []
+    assert subscribe_message.replies == []
+
+    db.add_group_subscription(-100, "group", "Group")
+    unsubscribe_message = FakeMessage("/unsubscribe")
+    unsubscribe_update = FakeUpdate(FakeUser(200, "user"), FakeChat("group", -100, "Group"), message=unsubscribe_message)
+
+    asyncio.run(handlers.unsubscribe_command(unsubscribe_update, context))
+
+    assert db.list_group_subscribers() == [-100]
+    assert unsubscribe_message.replies == []
+
+
+def test_bot_admin_can_unsubscribe_group_chat(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "admin", "Анна", "Админ")
+    db.approve_user(200)
+    db.set_admin(200, True)
+    db.add_group_subscription(-100, "group", "Group")
+    message = FakeMessage("/unsubscribe")
+    update = FakeUpdate(FakeUser(200, "admin"), FakeChat("group", -100, "Group"), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.unsubscribe_command(update, context))
+
+    assert db.list_group_subscribers() == []
+    assert message.replies == [("text", "Ок, чат отписан.", {})]
+
+
+def test_private_admin_subscribe_and_unsubscribe_still_work(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "admin", "Анна", "Админ")
+    db.approve_user(200)
+    db.set_admin(200, True)
+    context = FakeContext()
+
+    subscribe_message = FakeMessage("/subscribe")
+    subscribe_update = FakeUpdate(FakeUser(200, "admin"), FakeChat(), message=subscribe_message)
+    asyncio.run(handlers.subscribe_command(subscribe_update, context))
+
+    assert db.list_subscribers() == [200]
+    assert subscribe_message.replies == [("text", "Подписка на изменения расписания включена.", {})]
+
+    unsubscribe_message = FakeMessage("/unsubscribe")
+    unsubscribe_update = FakeUpdate(FakeUser(200, "admin"), FakeChat(), message=unsubscribe_message)
+    asyncio.run(handlers.unsubscribe_command(unsubscribe_update, context))
+
+    assert db.list_subscribers() == []
+    assert unsubscribe_message.replies == [("text", "Подписка отключена.", {})]
+
+
+def test_schedule_change_notifications_include_group_subscribers(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.ensure_root_user(100, "root", "Root", "Admin")
+    db.add_subscription(100)
+    db.add_group_subscription(-100, "group", "Group")
+    context = FakeContext()
+
+    asyncio.run(handlers._notify_schedule_change(context, "Расписание изменено."))
+
+    assert context.bot.sent == [
+        (100, "Расписание изменено.", {}),
+        (-100, "Расписание изменено.", {}),
+    ]

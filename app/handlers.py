@@ -241,18 +241,35 @@ class BotHandlers:
             return
 
     async def subscribe_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        user = await self._require_admin_private(update)
-        if user is None:
+        if self._is_private(update):
+            user = await self._require_admin_private(update)
+            if user is None:
+                return
+            self.db.add_subscription(int(user["telegram_id"]))
+            await update.effective_message.reply_text("Подписка на изменения расписания включена.")
             return
-        self.db.add_subscription(int(user["telegram_id"]))
-        await update.effective_message.reply_text("Подписка на изменения расписания включена.")
+
+        if not self._is_group(update) or not self._is_bot_admin(update):
+            return
+
+        chat = update.effective_chat
+        self.db.add_group_subscription(int(chat.id), chat.type, chat.title)
+        await update.effective_message.reply_text("Ок, чат подписан.")
 
     async def unsubscribe_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        user = await self._require_admin_private(update)
-        if user is None:
+        if self._is_private(update):
+            user = await self._require_admin_private(update)
+            if user is None:
+                return
+            self.db.remove_subscription(int(user["telegram_id"]))
+            await update.effective_message.reply_text("Подписка отключена.")
             return
-        self.db.remove_subscription(int(user["telegram_id"]))
-        await update.effective_message.reply_text("Подписка отключена.")
+
+        if not self._is_group(update) or not self._is_bot_admin(update):
+            return
+
+        self.db.remove_group_subscription(int(update.effective_chat.id))
+        await update.effective_message.reply_text("Ок, чат отписан.")
 
     async def set_preacher_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._require_admin_private(update) is None:
@@ -643,6 +660,11 @@ class BotHandlers:
                 await context.bot.send_message(user_id, text)
             except TelegramError:
                 LOGGER.exception("Failed to send schedule notification to %s", user_id)
+        for chat_id in self.db.list_group_subscribers():
+            try:
+                await context.bot.send_message(chat_id, text)
+            except TelegramError:
+                LOGGER.exception("Failed to send schedule notification to group %s", chat_id)
 
     async def _notify_user_approved(self, context: ContextTypes.DEFAULT_TYPE, user: dict) -> None:
         try:
@@ -740,6 +762,13 @@ class BotHandlers:
 
     def _is_private(self, update: Update) -> bool:
         return bool(update.effective_chat and update.effective_chat.type == "private")
+
+    def _is_group(self, update: Update) -> bool:
+        return bool(update.effective_chat and update.effective_chat.type in {"group", "supergroup"})
+
+    def _is_bot_admin(self, update: Update) -> bool:
+        profile = self._profile_from_update(update)
+        return bool(profile and self.db.is_admin(profile.telegram_id, self.root_admin_id))
 
     def _is_root(self, user_id: int) -> bool:
         return self.root_admin_id is not None and user_id == self.root_admin_id

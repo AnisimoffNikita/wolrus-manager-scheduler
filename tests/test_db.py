@@ -64,3 +64,20 @@ def test_admin_edit_can_clear_and_assign_existing_user(tmp_path):
     removed = db.admin_clear_signup("2026-09-06", "svc_0", "помощник")
     assert removed == 1
     assert db.get_signups_for_occurrence("2026-09-06", "svc_0") == {}
+
+
+def test_group_subscriptions_are_idempotent_and_removable(tmp_path):
+    db = create_db(tmp_path)
+
+    db.add_group_subscription(-100, "group", "Old title")
+    db.add_group_subscription(-100, "supergroup", "New title")
+
+    assert db.list_group_subscribers() == [-100]
+    with db.connect() as con:
+        row = con.execute("SELECT * FROM group_subscriptions WHERE chat_id = ?", (-100,)).fetchone()
+    assert row["chat_type"] == "supergroup"
+    assert row["title"] == "New title"
+
+    db.remove_group_subscription(-100)
+
+    assert db.list_group_subscribers() == []

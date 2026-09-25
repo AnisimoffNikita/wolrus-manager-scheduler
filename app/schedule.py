@@ -115,10 +115,10 @@ def format_user_html(row: Mapping[str, object] | None) -> str:
     if not row:
         return "свободно"
 
-    full_name = escape(format_user_short(row))
     username = str(row.get("username") or "").strip()
     if username:
-        return f"<u>{full_name}</u> @{escape(username)}"
+        return f"@{escape(username)}"
+    full_name = escape(format_user_short(row))
     return f"<u>{full_name}</u>"
 
 

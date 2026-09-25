@@ -70,6 +70,13 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS group_subscriptions (
+                    chat_id INTEGER PRIMARY KEY,
+                    chat_type TEXT NOT NULL,
+                    title TEXT,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS approval_messages (
                     pending_user_id INTEGER NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
                     admin_user_id INTEGER NOT NULL,
@@ -234,6 +241,28 @@ class Database:
                 """
             )
             return [int(row["user_id"]) for row in rows]
+
+    def add_group_subscription(self, chat_id: int, chat_type: str, title: str | None) -> None:
+        with self.connect() as con:
+            con.execute(
+                """
+                INSERT INTO group_subscriptions (chat_id, chat_type, title, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    chat_type = excluded.chat_type,
+                    title = excluded.title
+                """,
+                (chat_id, chat_type, title, _now()),
+            )
+
+    def remove_group_subscription(self, chat_id: int) -> None:
+        with self.connect() as con:
+            con.execute("DELETE FROM group_subscriptions WHERE chat_id = ?", (chat_id,))
+
+    def list_group_subscribers(self) -> list[int]:
+        with self.connect() as con:
+            rows = con.execute("SELECT chat_id FROM group_subscriptions ORDER BY chat_id")
+            return [int(row["chat_id"]) for row in rows]
 
     def add_approval_message(self, pending_user_id: int, admin_user_id: int, chat_id: int, message_id: int) -> None:
         with self.connect() as con:
@@ -426,4 +455,3 @@ def _one(cursor: sqlite3.Cursor) -> dict:
 def _maybe_one(cursor: sqlite3.Cursor) -> dict | None:
     row = cursor.fetchone()
     return _row(row) if row is not None else None
-
