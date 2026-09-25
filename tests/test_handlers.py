@@ -88,6 +88,10 @@ def make_handlers(tmp_path, root_id=100):
     return BotHandlers(db, config, root_id), db
 
 
+def keyboard_callback_data(markup):
+    return [button.callback_data for row in markup.inline_keyboard for button in row]
+
+
 def test_registration_approval_edits_saved_admin_messages(tmp_path):
     handlers, db = make_handlers(tmp_path)
     db.ensure_root_user(100, "root", "Root", "Admin")
@@ -239,6 +243,8 @@ def test_root_start_sets_admin_commands(tmp_path):
         "unsubscribe",
         "set_preacher",
         "edit",
+        "disable",
+        "enable",
     )
     assert context.bot.commands[-1][1].chat_id == 100
 
@@ -265,6 +271,8 @@ def test_admin_role_changes_update_command_menu(tmp_path):
         "unsubscribe",
         "set_preacher",
         "edit",
+        "disable",
+        "enable",
     )
     assert context.bot.commands[-1][1].chat_id == 200
 
@@ -310,6 +318,124 @@ def test_users_menu_approve_notifies_user(tmp_path):
 
     assert db.get_user(200)["status"] == "approved"
     assert context.bot.sent == [(200, "Ваша заявка одобрена. Теперь можно пользоваться /docs, /schedule и /serve.", {})]
+
+
+def test_disable_command_shows_active_occurrences_for_admin(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.ensure_root_user(100, "root", "Root", "Admin")
+    occurrence = next_occurrences(handlers.config)[0]
+    message = FakeMessage("/disable")
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.disable_command(update, context))
+
+    kind, text, kwargs = message.replies[0]
+    assert kind == "text"
+    assert text == "Выберите собрание, чтобы закрыть отметки:"
+    assert f"occ:d:{occurrence.date_key}:{occurrence.service_key}" in keyboard_callback_data(kwargs["reply_markup"])
+
+
+def test_disable_callback_closes_occurrence(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    occurrence = next_occurrences(handlers.config)[0]
+    query = FakeQuery(f"occ:d:{occurrence.date_key}:{occurrence.service_key}", FakeUser(100, "root"))
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
+    context = FakeContext()
+
+    asyncio.run(handlers.occurrence_status_callback(update, context))
+
+    assert db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
+    assert query.edits == [(f"Ок, отметки закрыты: {format_short_date(occurrence.service_date)} 4.0.", {})]
+
+
+def test_serve_command_hides_disabled_occurrence(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "user", "Иван", "Петров")
+    db.approve_user(200)
+    occurrences = next_occurrences(handlers.config)
+    disabled = occurrences[0]
+    visible = occurrences[1]
+    db.disable_occurrence(disabled.date_key, disabled.service_key)
+    message = FakeMessage("/serve")
+    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.serve_command(update, context))
+
+    callback_data = keyboard_callback_data(message.replies[0][2]["reply_markup"])
+    assert f"s:o:{disabled.date_key}:{disabled.service_key}" not in callback_data
+    assert f"s:o:{visible.date_key}:{visible.service_key}" in callback_data
+
+
+def test_serve_callback_rejects_disabled_occurrence_assignment(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "user", "Иван", "Петров")
+    db.approve_user(200)
+    occurrence = next_occurrences(handlers.config)[0]
+    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
+    query = FakeQuery(f"s:r:{occurrence.date_key}:{occurrence.service_key}:0", FakeUser(200, "user"))
+    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
+    context = FakeContext()
+
+    asyncio.run(handlers.serve_callback(update, context))
+
+    assert db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key) == {}
+    assert query.edits == [("Отметки на это собрание закрыты.", {})]
+
+
+def test_serve_callback_rejects_disabled_occurrence_unserve(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "user", "Иван", "Петров")
+    db.approve_user(200)
+    occurrence = next_occurrences(handlers.config)[0]
+    db.assign_signup(occurrence.date_key, occurrence.service_key, "админ", 200)
+    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
+    query = FakeQuery(f"s:u:{occurrence.date_key}:{occurrence.service_key}", FakeUser(200, "user"))
+    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
+    context = FakeContext()
+
+    asyncio.run(handlers.serve_callback(update, context))
+
+    assert "админ" in db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key)
+    assert query.edits == [("Отметки на это собрание закрыты.", {})]
+
+
+def test_enable_command_shows_disabled_occurrences_and_opens_selected(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.ensure_root_user(100, "root", "Root", "Admin")
+    occurrence = next_occurrences(handlers.config)[0]
+    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
+    message = FakeMessage("/enable")
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.enable_command(update, context))
+
+    kind, text, kwargs = message.replies[0]
+    assert kind == "text"
+    assert text == "Выберите собрание, чтобы открыть отметки:"
+    assert f"occ:e:{occurrence.date_key}:{occurrence.service_key}" in keyboard_callback_data(kwargs["reply_markup"])
+
+    query = FakeQuery(f"occ:e:{occurrence.date_key}:{occurrence.service_key}", FakeUser(100, "root"))
+    callback_update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
+    asyncio.run(handlers.occurrence_status_callback(callback_update, context))
+
+    assert not db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
+    assert query.edits == [(f"Ок, отметки открыты: {format_short_date(occurrence.service_date)} 4.0.", {})]
+
+
+def test_disable_command_rejects_non_admin(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "user", "Иван", "Петров")
+    db.approve_user(200)
+    message = FakeMessage("/disable")
+    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.disable_command(update, context))
+
+    assert message.replies == [("text", "Команда доступна только администраторам.", {})]
 
 
 def test_bot_admin_can_subscribe_group_chat(tmp_path):

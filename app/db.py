@@ -65,6 +65,13 @@ class Database:
                     PRIMARY KEY (service_date, service_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS disabled_occurrences (
+                    service_date TEXT NOT NULL,
+                    service_key TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (service_date, service_key)
+                );
+
                 CREATE TABLE IF NOT EXISTS subscriptions (
                     user_id INTEGER PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,
                     created_at TEXT NOT NULL
@@ -263,6 +270,47 @@ class Database:
         with self.connect() as con:
             rows = con.execute("SELECT chat_id FROM group_subscriptions ORDER BY chat_id")
             return [int(row["chat_id"]) for row in rows]
+
+    def disable_occurrence(self, service_date: str, service_key: str) -> None:
+        with self.connect() as con:
+            con.execute(
+                """
+                INSERT OR IGNORE INTO disabled_occurrences (service_date, service_key, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (service_date, service_key, _now()),
+            )
+
+    def enable_occurrence(self, service_date: str, service_key: str) -> None:
+        with self.connect() as con:
+            con.execute(
+                "DELETE FROM disabled_occurrences WHERE service_date = ? AND service_key = ?",
+                (service_date, service_key),
+            )
+
+    def is_occurrence_disabled(self, service_date: str, service_key: str) -> bool:
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT 1 FROM disabled_occurrences WHERE service_date = ? AND service_key = ?",
+                (service_date, service_key),
+            ).fetchone()
+            return row is not None
+
+    def list_disabled_occurrence_keys(self, occurrences: Iterable[Occurrence]) -> set[tuple[str, str]]:
+        pairs = {(occ.date_key, occ.service_key) for occ in occurrences}
+        if not pairs:
+            return set()
+
+        result: set[tuple[str, str]] = set()
+        with self.connect() as con:
+            for service_date, service_key in pairs:
+                row = con.execute(
+                    "SELECT service_date, service_key FROM disabled_occurrences WHERE service_date = ? AND service_key = ?",
+                    (service_date, service_key),
+                ).fetchone()
+                if row is not None:
+                    result.add((str(row["service_date"]), str(row["service_key"])))
+        return result
 
     def add_approval_message(self, pending_user_id: int, admin_user_id: int, chat_id: int, message_id: int) -> None:
         with self.connect() as con:

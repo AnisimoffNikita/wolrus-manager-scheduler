@@ -50,12 +50,15 @@ def build_application(config: BotConfig) -> Application:
     app.add_handler(CommandHandler("unsubscribe", handlers.unsubscribe_command))
     app.add_handler(CommandHandler("set_preacher", handlers.set_preacher_command))
     app.add_handler(CommandHandler("edit", handlers.edit_command))
+    app.add_handler(CommandHandler("disable", handlers.disable_command))
+    app.add_handler(CommandHandler("enable", handlers.enable_command))
 
     app.add_handler(CallbackQueryHandler(handlers.approval_callback, pattern=r"^reg:"))
     app.add_handler(CallbackQueryHandler(handlers.serve_callback, pattern=r"^s:"))
     app.add_handler(CallbackQueryHandler(handlers.user_callback, pattern=r"^u:"))
     app.add_handler(CallbackQueryHandler(handlers.preacher_callback, pattern=r"^pre:"))
     app.add_handler(CallbackQueryHandler(handlers.edit_callback, pattern=r"^ed:"))
+    app.add_handler(CallbackQueryHandler(handlers.occurrence_status_callback, pattern=r"^occ:"))
     app.add_handler(CallbackQueryHandler(handlers.noop_callback, pattern=r"^noop$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.text_message))
     return app

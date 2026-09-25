@@ -8,21 +8,22 @@ def service(key: str, name: str, day: int, times=("17:30",), roles=("админ"
     return ServiceTemplate(key=key, name=name, day=day, times=tuple(times), roles=tuple(roles), order=order)
 
 
-def test_single_weekly_service_gives_four_occurrences():
+def test_single_weekly_service_gives_five_weeks_of_occurrences():
     config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
 
     occurrences = next_occurrences(config, today=date(2026, 9, 1))
 
-    assert len(occurrences) == 4
+    assert len(occurrences) == 5
     assert [item.service_date for item in occurrences] == [
         date(2026, 9, 6),
         date(2026, 9, 13),
         date(2026, 9, 20),
         date(2026, 9, 27),
+        date(2026, 10, 4),
     ]
 
 
-def test_two_day_template_gives_up_to_eight_occurrences_for_four_weeks():
+def test_two_day_template_gives_up_to_ten_occurrences_for_five_weeks():
     config = BotConfig(
         bot_token="token",
         timezone="Europe/Moscow",
@@ -34,7 +35,7 @@ def test_two_day_template_gives_up_to_eight_occurrences_for_four_weeks():
 
     occurrences = next_occurrences(config, today=date(2026, 9, 1))
 
-    assert len(occurrences) == 8
+    assert len(occurrences) == 10
     assert occurrences[0].service_date == date(2026, 9, 5)
     assert occurrences[1].service_date == date(2026, 9, 6)
 
@@ -44,7 +45,7 @@ def test_multiple_times_do_not_increase_signup_slots():
 
     occurrences = next_occurrences(config, today=date(2026, 9, 1))
 
-    assert len(occurrences) == 4
+    assert len(occurrences) == 5
     assert occurrences[0].service.times == ("11:00", "14:00")
 
 

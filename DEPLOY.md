@@ -2,16 +2,64 @@
 
 Инструкция описывает минимальный стабильный запуск бота на виртуальном сервере по SSH: Docker, постоянная SQLite-база, systemd-сервис и автозапуск после перезагрузки.
 
+Образ собирается локально на вашем Mac с M1, а сервер только загружает уже готовый Docker-образ и запускает контейнер.
+
 Целевая схема:
 
 - сервер Ubuntu/Debian с systemd;
-- код лежит в `/opt/scheduler-bot`;
+- на сервере есть `/opt/scheduler-bot/config.yaml` и `/opt/scheduler-bot/data`;
 - `config.yaml` монтируется в контейнер как `/app/config.yaml:ro`;
 - база SQLite хранится на сервере в `/opt/scheduler-bot/data/bot.sqlite3`;
-- Docker-образ собирается локально на сервере из `Dockerfile`;
+- Docker-образ собирается локально под Linux-платформу и передается на сервер как `.tar`;
 - systemd запускает контейнер, перезапускает его при падении и поднимает после reboot.
 
-## 1. Подключиться к серверу
+## 1. Собрать образ локально на Mac M1
+
+Команды выполняются локально в корне репозитория.
+
+Для обычного VPS на Intel/AMD собирайте `linux/amd64`:
+
+```bash
+docker buildx build \
+  --platform linux/amd64 \
+  -t scheduler-bot:latest \
+  --output type=docker,dest=scheduler-bot-linux-amd64.tar \
+  .
+```
+
+Если ваш сервер тоже ARM/aarch64, используйте `linux/arm64` и другое имя файла:
+
+```bash
+docker buildx build \
+  --platform linux/arm64 \
+  -t scheduler-bot:latest \
+  --output type=docker,dest=scheduler-bot-linux-arm64.tar \
+  .
+```
+
+Проверить архитектуру сервера можно так:
+
+```bash
+ssh root@SERVER_IP 'uname -m'
+```
+
+Обычно `x86_64` означает `linux/amd64`, а `aarch64` означает `linux/arm64`.
+
+## 2. Скопировать образ на сервер
+
+Для обычного `linux/amd64` VPS:
+
+```bash
+scp scheduler-bot-linux-amd64.tar root@SERVER_IP:/tmp/scheduler-bot.tar
+```
+
+Если собирали `linux/arm64`, скопируйте соответствующий tar:
+
+```bash
+scp scheduler-bot-linux-arm64.tar root@SERVER_IP:/tmp/scheduler-bot.tar
+```
+
+## 3. Подключиться к серверу
 
 ```bash
 ssh root@SERVER_IP
@@ -19,35 +67,23 @@ ssh root@SERVER_IP
 
 Дальше команды показаны с `sudo`. Если вы работаете под `root`, `sudo` можно не писать.
 
-## 2. Установить Docker и git
+## 4. Установить Docker
 
 ```bash
 sudo apt update
-sudo apt install -y docker.io git
+sudo apt install -y docker.io
 sudo systemctl enable --now docker
 sudo docker --version
 ```
 
-## 3. Загрузить проект
-
-```bash
-sudo mkdir -p /opt
-cd /opt
-sudo git clone <URL_РЕПОЗИТОРИЯ> scheduler-bot
-cd /opt/scheduler-bot
-```
-
-Если репозиторий приватный, заранее настройте SSH-ключ или используйте доступный вам HTTPS/SSH URL.
-
-## 4. Подготовить конфиг и данные
+## 5. Подготовить директории, конфиг и данные
 
 ```bash
 sudo mkdir -p /opt/scheduler-bot/data
-sudo cp config.example.yaml config.yaml
-sudo nano config.yaml
+sudo nano /opt/scheduler-bot/config.yaml
 ```
 
-Минимально проверьте в `config.yaml`:
+Минимальный пример `config.yaml`:
 
 ```yaml
 bot_token: "telegram-bot-token"
@@ -55,20 +91,31 @@ root_admin_id: 123456789
 database_path: "/app/data/bot.sqlite3"
 log_level: "INFO"
 timezone: Europe/Moscow
+
+service:
+  - name: "4.0"
+    day: 7
+    times:
+      - "17:30"
+    roles:
+      - админ
+      - помощник
 ```
 
-`database_path` должен быть именно внутри `/app/data`, потому что эта директория будет смонтирована из `/opt/scheduler-bot/data`. Так база переживет пересборку образа, рестарт контейнера и перезагрузку сервера.
+`database_path` должен быть именно внутри `/app/data`, потому что эта директория будет смонтирована из `/opt/scheduler-bot/data`. Так база переживет загрузку новой версии образа, рестарт контейнера и перезагрузку сервера.
 
 Если `root_admin_id` пока неизвестен, оставьте его пустым, запустите бота, отправьте ему сообщение в Telegram и посмотрите id в логах. После этого впишите id в `config.yaml` и перезапустите сервис.
 
-## 5. Собрать Docker-образ
+## 6. Загрузить Docker-образ на сервере
 
 ```bash
-cd /opt/scheduler-bot
-sudo docker build -t scheduler-bot:latest .
+sudo docker load -i /tmp/scheduler-bot.tar
+sudo docker image ls scheduler-bot
 ```
 
-## 6. Создать systemd-сервис
+После `docker load` на сервере должен появиться образ `scheduler-bot:latest`.
+
+## 7. Создать systemd-сервис
 
 Создайте файл:
 
@@ -116,7 +163,7 @@ sudo systemctl status scheduler-bot
 sudo reboot
 ```
 
-## 7. Логи и управление
+## 8. Логи и управление
 
 Смотреть логи в реальном времени:
 
@@ -149,19 +196,30 @@ sudo docker ps
 sudo docker logs scheduler-bot
 ```
 
-## 8. Обновление версии
+## 9. Обновление версии
+
+Локально на Mac M1 пересоберите образ под платформу сервера:
 
 ```bash
-cd /opt/scheduler-bot
-sudo git pull
-sudo docker build -t scheduler-bot:latest .
+docker buildx build \
+  --platform linux/amd64 \
+  -t scheduler-bot:latest \
+  --output type=docker,dest=scheduler-bot-linux-amd64.tar \
+  .
+scp scheduler-bot-linux-amd64.tar root@SERVER_IP:/tmp/scheduler-bot.tar
+```
+
+На сервере загрузите новый образ и перезапустите сервис:
+
+```bash
+sudo docker load -i /tmp/scheduler-bot.tar
 sudo systemctl restart scheduler-bot
 sudo systemctl status scheduler-bot
 ```
 
 База и `config.yaml` при этом остаются на сервере и не удаляются.
 
-## 9. Backup SQLite
+## 10. Backup SQLite
 
 Остановить сервис на время копирования:
 
@@ -178,7 +236,7 @@ sudo systemctl start scheduler-bot
 sudo ls -lh /opt/scheduler-bot/backups
 ```
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 Если сервис не запускается:
 
@@ -189,6 +247,8 @@ sudo journalctl -u scheduler-bot -n 100 --no-pager
 
 Частые причины:
 
+- образ собран не под ту архитектуру: проверьте `uname -m` на сервере и используйте `--platform linux/amd64` для `x86_64` или `--platform linux/arm64` для `aarch64`;
+- образ не загружен на сервере: выполните `sudo docker load -i /tmp/scheduler-bot.tar` и проверьте `sudo docker image ls scheduler-bot`;
 - неверный `bot_token`: Telegram API будет отклонять запуск или запросы;
 - пустой `root_admin_id`: бот работает в bootstrap-режиме и пишет Telegram id пользователей в лог;
 - `database_path` оставлен как `bot.sqlite3`: база окажется внутри контейнера и может потеряться при пересоздании контейнера;

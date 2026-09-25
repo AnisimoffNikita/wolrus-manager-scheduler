@@ -127,7 +127,10 @@ class BotHandlers:
         if user is None:
             return
 
-        occurrences = next_occurrences(self.config)
+        occurrences = self._active_occurrences(next_occurrences(self.config))
+        if not occurrences:
+            await update.effective_message.reply_text("Нет доступных собраний для отметок.")
+            return
         preachers = self.db.get_preachers(occurrences)
         await update.effective_message.reply_text(
             "Выберите собрание:",
@@ -152,6 +155,9 @@ class BotHandlers:
             if occurrence is None:
                 await query.edit_message_text("Собрание не найдено. Откройте /serve заново.")
                 return
+            if self.db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key):
+                await query.edit_message_text("Отметки на это собрание закрыты.")
+                return
             await self._show_serve_roles(query, occurrence, int(user["telegram_id"]))
             return
 
@@ -159,6 +165,9 @@ class BotHandlers:
             occurrence = find_occurrence(self.config, parts[2], parts[3])
             if occurrence is None:
                 await query.edit_message_text("Собрание не найдено. Откройте /serve заново.")
+                return
+            if self.db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key):
+                await query.edit_message_text("Отметки на это собрание закрыты.")
                 return
             role_index = int(parts[4])
             if role_index < 0 or role_index >= len(occurrence.service.roles):
@@ -185,6 +194,9 @@ class BotHandlers:
             occurrence = find_occurrence(self.config, parts[2], parts[3])
             if occurrence is None:
                 await query.edit_message_text("Собрание не найдено. Откройте /serve заново.")
+                return
+            if self.db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key):
+                await query.edit_message_text("Отметки на это собрание закрыты.")
                 return
             if not self._can_change_occurrence(occurrence):
                 await query.edit_message_text("Это собрание уже нельзя изменить.")
@@ -270,6 +282,58 @@ class BotHandlers:
 
         self.db.remove_group_subscription(int(update.effective_chat.id))
         await update.effective_message.reply_text("Ок, чат отписан.")
+
+    async def disable_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._require_admin_private(update) is None:
+            return
+        occurrences = self._active_occurrences(next_occurrences(self.config))
+        if not occurrences:
+            await update.effective_message.reply_text("Нет активных ближайших собраний.")
+            return
+        preachers = self.db.get_preachers(occurrences)
+        await update.effective_message.reply_text(
+            "Выберите собрание, чтобы закрыть отметки:",
+            reply_markup=occurrence_keyboard(occurrences, "occ:d", preachers, group_by_week=True),
+        )
+
+    async def enable_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._require_admin_private(update) is None:
+            return
+        occurrences = self._disabled_occurrences(next_occurrences(self.config))
+        if not occurrences:
+            await update.effective_message.reply_text("Нет закрытых ближайших собраний.")
+            return
+        preachers = self.db.get_preachers(occurrences)
+        await update.effective_message.reply_text(
+            "Выберите собрание, чтобы открыть отметки:",
+            reply_markup=occurrence_keyboard(occurrences, "occ:e", preachers, group_by_week=True),
+        )
+
+    async def occurrence_status_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        await query.answer()
+        if await self._require_admin_callback(update) is None:
+            return
+
+        parts = query.data.split(":")
+        if len(parts) != 4:
+            return
+        action = parts[1]
+        occurrence = find_occurrence(self.config, parts[2], parts[3])
+        if occurrence is None:
+            await query.edit_message_text("Собрание не найдено. Откройте команду заново.")
+            return
+
+        if action == "d":
+            self.db.disable_occurrence(occurrence.date_key, occurrence.service_key)
+            await query.edit_message_text(f"Ок, отметки закрыты: {self._plain_occurrence_title(occurrence)}.")
+            return
+        if action == "e":
+            self.db.enable_occurrence(occurrence.date_key, occurrence.service_key)
+            await query.edit_message_text(f"Ок, отметки открыты: {self._plain_occurrence_title(occurrence)}.")
+            return
 
     async def set_preacher_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._require_admin_private(update) is None:
@@ -776,6 +840,14 @@ class BotHandlers:
     def _is_blocked(self, user_id: int) -> bool:
         user = self.db.get_user(user_id)
         return bool(user and user["status"] == "blocked" and not self._is_root(user_id))
+
+    def _active_occurrences(self, occurrences: list[Occurrence]) -> list[Occurrence]:
+        disabled = self.db.list_disabled_occurrence_keys(occurrences)
+        return [occ for occ in occurrences if (occ.date_key, occ.service_key) not in disabled]
+
+    def _disabled_occurrences(self, occurrences: list[Occurrence]) -> list[Occurrence]:
+        disabled = self.db.list_disabled_occurrence_keys(occurrences)
+        return [occ for occ in occurrences if (occ.date_key, occ.service_key) in disabled]
 
     def _can_change_occurrence(self, occurrence: Occurrence) -> bool:
         today = datetime.now(self.config.tzinfo).date()

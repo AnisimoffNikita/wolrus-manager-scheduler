@@ -1,4 +1,6 @@
+from app.config import BotConfig, ServiceTemplate
 from app.db import Database, SignupConflictError
+from app.schedule import next_occurrences
 
 
 def create_db(tmp_path):
@@ -13,6 +15,15 @@ def add_user(db, user_id, first="Иван", last="Петров", admin=False):
     if admin:
         db.set_admin(user_id, True)
     return db.get_user(user_id)
+
+
+def make_occurrences():
+    config = BotConfig(
+        bot_token="token",
+        timezone="Europe/Moscow",
+        services=(ServiceTemplate("svc_0", "4.0", 7, ("17:30",), ("админ", "помощник"), 0),),
+    )
+    return next_occurrences(config)
 
 
 def test_schema_creation_is_idempotent(tmp_path):
@@ -81,3 +92,20 @@ def test_group_subscriptions_are_idempotent_and_removable(tmp_path):
     db.remove_group_subscription(-100)
 
     assert db.list_group_subscribers() == []
+
+
+def test_disabled_occurrences_are_idempotent_listed_and_removable(tmp_path):
+    db = create_db(tmp_path)
+    occurrences = make_occurrences()
+    occurrence = occurrences[0]
+
+    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
+    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
+
+    assert db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
+    assert db.list_disabled_occurrence_keys(occurrences) == {(occurrence.date_key, occurrence.service_key)}
+
+    db.enable_occurrence(occurrence.date_key, occurrence.service_key)
+
+    assert not db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
+    assert db.list_disabled_occurrence_keys(occurrences) == set()

@@ -39,7 +39,7 @@ class Occurrence:
         return self.service.key
 
 
-def next_occurrences(config: BotConfig, today: date | None = None, weeks: int = 4) -> list[Occurrence]:
+def next_occurrences(config: BotConfig, today: date | None = None, weeks: int = 5) -> list[Occurrence]:
     if today is None:
         today = datetime.now(config.tzinfo).date()
 
