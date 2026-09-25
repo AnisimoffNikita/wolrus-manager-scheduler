@@ -32,6 +32,7 @@ ADMIN_COMMANDS = (
     BotCommand("subscribe", "подписаться на изменения"),
     BotCommand("unsubscribe", "отписаться от изменений"),
     BotCommand("set_preacher", "задать проповедника"),
+    BotCommand("comment", "комментарий к собранию"),
     BotCommand("edit", "редактировать расписание"),
     BotCommand("disable", "закрыть отметки"),
     BotCommand("enable", "открыть отметки"),

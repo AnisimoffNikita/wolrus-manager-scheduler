@@ -65,6 +65,14 @@ class Database:
                     PRIMARY KEY (service_date, service_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS occurrence_comments (
+                    service_date TEXT NOT NULL,
+                    service_key TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (service_date, service_key)
+                );
+
                 CREATE TABLE IF NOT EXISTS disabled_occurrences (
                     service_date TEXT NOT NULL,
                     service_key TEXT NOT NULL,
@@ -482,6 +490,53 @@ class Database:
                         updated_at = excluded.updated_at
                     """,
                     (service_date, service_key, name, _now()),
+                )
+
+    def get_comments(self, occurrences: Iterable[Occurrence]) -> dict[tuple[str, str], str]:
+        pairs = {(occ.date_key, occ.service_key) for occ in occurrences}
+        if not pairs:
+            return {}
+
+        result: dict[tuple[str, str], str] = {}
+        with self.connect() as con:
+            for service_date, service_key in pairs:
+                row = _maybe_one(
+                    con.execute(
+                        "SELECT text FROM occurrence_comments WHERE service_date = ? AND service_key = ?",
+                        (service_date, service_key),
+                    )
+                )
+                if row:
+                    result[(service_date, service_key)] = row["text"]
+        return result
+
+    def get_comment(self, service_date: str, service_key: str) -> str | None:
+        with self.connect() as con:
+            row = _maybe_one(
+                con.execute(
+                    "SELECT text FROM occurrence_comments WHERE service_date = ? AND service_key = ?",
+                    (service_date, service_key),
+                )
+            )
+            return str(row["text"]) if row else None
+
+    def set_comment(self, service_date: str, service_key: str, text: str | None) -> None:
+        with self.connect() as con:
+            if text is None:
+                con.execute(
+                    "DELETE FROM occurrence_comments WHERE service_date = ? AND service_key = ?",
+                    (service_date, service_key),
+                )
+            else:
+                con.execute(
+                    """
+                    INSERT INTO occurrence_comments (service_date, service_key, text, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(service_date, service_key) DO UPDATE SET
+                        text = excluded.text,
+                        updated_at = excluded.updated_at
+                    """,
+                    (service_date, service_key, text, _now()),
                 )
 
 

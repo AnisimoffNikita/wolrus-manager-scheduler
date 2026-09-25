@@ -109,3 +109,20 @@ def test_disabled_occurrences_are_idempotent_listed_and_removable(tmp_path):
 
     assert not db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
     assert db.list_disabled_occurrence_keys(occurrences) == set()
+
+
+def test_comments_can_be_set_updated_listed_and_deleted(tmp_path):
+    db = create_db(tmp_path)
+    occurrences = make_occurrences()
+    occurrence = occurrences[0]
+
+    db.set_comment(occurrence.date_key, occurrence.service_key, "первый комментарий")
+    db.set_comment(occurrence.date_key, occurrence.service_key, "обновленный комментарий")
+
+    assert db.get_comment(occurrence.date_key, occurrence.service_key) == "обновленный комментарий"
+    assert db.get_comments(occurrences) == {(occurrence.date_key, occurrence.service_key): "обновленный комментарий"}
+
+    db.set_comment(occurrence.date_key, occurrence.service_key, None)
+
+    assert db.get_comment(occurrence.date_key, occurrence.service_key) is None
+    assert db.get_comments(occurrences) == {}

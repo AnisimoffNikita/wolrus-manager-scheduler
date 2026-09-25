@@ -3,7 +3,16 @@ from __future__ import annotations
 import logging
 
 from telegram import Update
-from telegram.ext import Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+from telegram.error import NetworkError
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from app.commands import set_base_commands, sync_known_user_commands
 from app.config import BotConfig, load_config
@@ -13,6 +22,7 @@ from app.handlers import BotHandlers
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_CONFIG_FILE = "config.yaml"
+TELEGRAM_TIMEOUT_SECONDS = 30.0
 
 
 def build_application(config: BotConfig) -> Application:
@@ -25,8 +35,9 @@ def build_application(config: BotConfig) -> Application:
         async def post_init(application: Application) -> None:
             await set_base_commands(application.bot)
 
-        app = ApplicationBuilder().token(config.bot_token).post_init(post_init).build()
+        app = _application_builder(config.bot_token).post_init(post_init).build()
         LOGGER.warning("root_admin_id is not set in config.yaml. Bot runs in bootstrap mode.")
+        app.add_error_handler(error_handler)
         app.add_handler(MessageHandler(filters.ALL, bootstrap_logger))
         return app
 
@@ -36,8 +47,9 @@ def build_application(config: BotConfig) -> Application:
     async def post_init(application: Application) -> None:
         await sync_known_user_commands(application.bot, db, config.root_admin_id)
 
-    app = ApplicationBuilder().token(config.bot_token).post_init(post_init).build()
+    app = _application_builder(config.bot_token).post_init(post_init).build()
     handlers = BotHandlers(db=db, config=config, root_admin_id=config.root_admin_id)
+    app.add_error_handler(error_handler)
 
     app.add_handler(CommandHandler("start", handlers.start_command))
     app.add_handler(CommandHandler("docs", handlers.docs_command))
@@ -49,6 +61,7 @@ def build_application(config: BotConfig) -> Application:
     app.add_handler(CommandHandler("subscribe", handlers.subscribe_command))
     app.add_handler(CommandHandler("unsubscribe", handlers.unsubscribe_command))
     app.add_handler(CommandHandler("set_preacher", handlers.set_preacher_command))
+    app.add_handler(CommandHandler("comment", handlers.comment_command))
     app.add_handler(CommandHandler("edit", handlers.edit_command))
     app.add_handler(CommandHandler("disable", handlers.disable_command))
     app.add_handler(CommandHandler("enable", handlers.enable_command))
@@ -57,11 +70,43 @@ def build_application(config: BotConfig) -> Application:
     app.add_handler(CallbackQueryHandler(handlers.serve_callback, pattern=r"^s:"))
     app.add_handler(CallbackQueryHandler(handlers.user_callback, pattern=r"^u:"))
     app.add_handler(CallbackQueryHandler(handlers.preacher_callback, pattern=r"^pre:"))
+    app.add_handler(CallbackQueryHandler(handlers.comment_callback, pattern=r"^com:"))
     app.add_handler(CallbackQueryHandler(handlers.edit_callback, pattern=r"^ed:"))
     app.add_handler(CallbackQueryHandler(handlers.occurrence_status_callback, pattern=r"^occ:"))
     app.add_handler(CallbackQueryHandler(handlers.noop_callback, pattern=r"^noop$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.text_message))
     return app
+
+
+def _application_builder(token: str) -> ApplicationBuilder:
+    return (
+        ApplicationBuilder()
+        .token(token)
+        .connect_timeout(TELEGRAM_TIMEOUT_SECONDS)
+        .read_timeout(TELEGRAM_TIMEOUT_SECONDS)
+        .write_timeout(TELEGRAM_TIMEOUT_SECONDS)
+        .pool_timeout(TELEGRAM_TIMEOUT_SECONDS)
+        .get_updates_connect_timeout(TELEGRAM_TIMEOUT_SECONDS)
+        .get_updates_read_timeout(TELEGRAM_TIMEOUT_SECONDS)
+        .get_updates_write_timeout(TELEGRAM_TIMEOUT_SECONDS)
+        .get_updates_pool_timeout(TELEGRAM_TIMEOUT_SECONDS)
+    )
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    error = context.error
+    if isinstance(error, NetworkError):
+        LOGGER.warning("Telegram network error while handling update: %s", error)
+        return
+
+    if error is None:
+        LOGGER.error("Unknown error while handling update")
+        return
+
+    LOGGER.error(
+        "Unhandled error while handling update",
+        exc_info=(type(error), error, error.__traceback__),
+    )
 
 
 async def bootstrap_logger(update: Update, _context) -> None:

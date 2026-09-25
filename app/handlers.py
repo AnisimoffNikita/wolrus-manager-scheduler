@@ -87,6 +87,9 @@ class BotHandlers:
         if awaiting == "preacher_name":
             await self._handle_preacher_text(update, context)
             return
+        if awaiting == "comment_text":
+            await self._handle_comment_text(update, context)
+            return
 
         user = self._profile_from_update(update)
         if user and self._is_blocked(user.telegram_id):
@@ -120,7 +123,8 @@ class BotHandlers:
         occurrences = next_occurrences(self.config)
         signups = self.db.get_signups(occurrences)
         preachers = self.db.get_preachers(occurrences)
-        await update.effective_message.reply_html(format_schedule_text(occurrences, signups, preachers))
+        comments = self.db.get_comments(occurrences)
+        await update.effective_message.reply_html(format_schedule_text(occurrences, signups, preachers, comments))
 
     async def serve_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = await self._require_approved_private(update)
@@ -368,6 +372,40 @@ class BotHandlers:
             "Отправьте - чтобы очистить."
         )
 
+    async def comment_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._require_admin_private(update) is None:
+            return
+        occurrences = next_occurrences(self.config)
+        preachers = self.db.get_preachers(occurrences)
+        await update.effective_message.reply_text(
+            "Выберите собрание для комментария:",
+            reply_markup=occurrence_keyboard(occurrences, "com:s", preachers, group_by_week=True),
+        )
+
+    async def comment_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        await query.answer()
+        if await self._require_admin_callback(update) is None:
+            return
+
+        parts = query.data.split(":")
+        if len(parts) != 4:
+            return
+        occurrence = find_occurrence(self.config, parts[2], parts[3])
+        if occurrence is None:
+            await query.edit_message_text("Собрание не найдено. Откройте /comment заново.")
+            return
+
+        context.user_data["awaiting"] = "comment_text"
+        context.user_data["comment_target"] = (occurrence.date_key, occurrence.service_key)
+        current = self.db.get_comment(occurrence.date_key, occurrence.service_key)
+        text = f"Введите комментарий для {self._plain_occurrence_title(occurrence)}.\nОтправьте - чтобы очистить."
+        if current:
+            text = f"{text}\n\nТекущий комментарий:\n{current}"
+        await query.edit_message_text(text)
+
     async def edit_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._require_admin_private(update) is None:
             return
@@ -529,6 +567,44 @@ class BotHandlers:
             message = f"Проповедник очищен для {self._plain_occurrence_title(occurrence)}"
         await update.effective_message.reply_text(message)
         await self._notify_schedule_change(context, message)
+
+    async def _handle_comment_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = await self._require_admin_private(update)
+        if user is None:
+            return
+        target = context.user_data.get("comment_target")
+        if not target:
+            context.user_data.pop("awaiting", None)
+            await update.effective_message.reply_text("Не вижу выбранного собрания. Запустите /comment заново.")
+            return
+
+        text = update.effective_message.text
+        if text is None:
+            await update.effective_message.reply_text("Введите комментарий или - чтобы очистить.")
+            return
+
+        comment_text = text.strip()
+        if not comment_text:
+            await update.effective_message.reply_text("Введите комментарий или - чтобы очистить.")
+            return
+
+        service_date, service_key = target
+        occurrence = find_occurrence(self.config, service_date, service_key)
+        if occurrence is None:
+            context.user_data.pop("awaiting", None)
+            context.user_data.pop("comment_target", None)
+            await update.effective_message.reply_text("Собрание больше не найдено в конфиге.")
+            return
+
+        comment = None if comment_text == "-" else comment_text
+        self.db.set_comment(service_date, service_key, comment)
+        context.user_data.pop("awaiting", None)
+        context.user_data.pop("comment_target", None)
+        if comment:
+            message = f"Комментарий установлен для {self._plain_occurrence_title(occurrence)}."
+        else:
+            message = f"Комментарий удален для {self._plain_occurrence_title(occurrence)}."
+        await update.effective_message.reply_text(message)
 
     async def _notify_admins_about_registration(self, context: ContextTypes.DEFAULT_TYPE, user: dict) -> None:
         text = (

@@ -242,6 +242,7 @@ def test_root_start_sets_admin_commands(tmp_path):
         "subscribe",
         "unsubscribe",
         "set_preacher",
+        "comment",
         "edit",
         "disable",
         "enable",
@@ -270,6 +271,7 @@ def test_admin_role_changes_update_command_menu(tmp_path):
         "subscribe",
         "unsubscribe",
         "set_preacher",
+        "comment",
         "edit",
         "disable",
         "enable",
@@ -434,6 +436,84 @@ def test_disable_command_rejects_non_admin(tmp_path):
     context = FakeContext()
 
     asyncio.run(handlers.disable_command(update, context))
+
+    assert message.replies == [("text", "Команда доступна только администраторам.", {})]
+
+
+def test_comment_command_shows_occurrences_for_admin(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.ensure_root_user(100, "root", "Root", "Admin")
+    occurrence = next_occurrences(handlers.config)[0]
+    message = FakeMessage("/comment")
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.comment_command(update, context))
+
+    kind, text, kwargs = message.replies[0]
+    assert kind == "text"
+    assert text == "Выберите собрание для комментария:"
+    assert f"com:s:{occurrence.date_key}:{occurrence.service_key}" in keyboard_callback_data(kwargs["reply_markup"])
+
+
+def test_comment_callback_saves_target_and_asks_for_text(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    occurrence = next_occurrences(handlers.config)[0]
+    db.set_comment(occurrence.date_key, occurrence.service_key, "старый комментарий")
+    query = FakeQuery(f"com:s:{occurrence.date_key}:{occurrence.service_key}", FakeUser(100, "root"))
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
+    context = FakeContext()
+
+    asyncio.run(handlers.comment_callback(update, context))
+
+    assert context.user_data["awaiting"] == "comment_text"
+    assert context.user_data["comment_target"] == (occurrence.date_key, occurrence.service_key)
+    assert "Введите комментарий" in query.edits[0][0]
+    assert "старый комментарий" in query.edits[0][0]
+
+
+def test_comment_text_saves_comment(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    occurrence = next_occurrences(handlers.config)[0]
+    context = FakeContext()
+    context.user_data["awaiting"] = "comment_text"
+    context.user_data["comment_target"] = (occurrence.date_key, occurrence.service_key)
+    message = FakeMessage("новый\nкомментарий")
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
+
+    asyncio.run(handlers.text_message(update, context))
+
+    assert db.get_comment(occurrence.date_key, occurrence.service_key) == "новый\nкомментарий"
+    assert "awaiting" not in context.user_data
+    assert "comment_target" not in context.user_data
+    assert message.replies == [(("text", f"Комментарий установлен для {format_short_date(occurrence.service_date)} 4.0.", {}))]
+
+
+def test_comment_text_dash_deletes_comment(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    occurrence = next_occurrences(handlers.config)[0]
+    db.set_comment(occurrence.date_key, occurrence.service_key, "старый комментарий")
+    context = FakeContext()
+    context.user_data["awaiting"] = "comment_text"
+    context.user_data["comment_target"] = (occurrence.date_key, occurrence.service_key)
+    message = FakeMessage("-")
+    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
+
+    asyncio.run(handlers.text_message(update, context))
+
+    assert db.get_comment(occurrence.date_key, occurrence.service_key) is None
+    assert message.replies == [(("text", f"Комментарий удален для {format_short_date(occurrence.service_date)} 4.0.", {}))]
+
+
+def test_comment_command_rejects_non_admin(tmp_path):
+    handlers, db = make_handlers(tmp_path)
+    db.create_pending_user(200, "user", "Иван", "Петров")
+    db.approve_user(200)
+    message = FakeMessage("/comment")
+    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
+    context = FakeContext()
+
+    asyncio.run(handlers.comment_command(update, context))
 
     assert message.replies == [("text", "Команда доступна только администраторам.", {})]
 

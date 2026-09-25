@@ -79,6 +79,21 @@ def test_schedule_text_marks_free_and_filled_roles():
     assert "помощник: свободно" in text
 
 
+def test_schedule_text_places_comment_under_roles_and_escapes_html():
+    config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
+    occurrences = next_occurrences(config, today=date(2026, 9, 6))[:2]
+    text = format_schedule_text(
+        occurrences,
+        {},
+        {},
+        {(occurrences[0].date_key, occurrences[0].service_key): "принести <чай>"},
+    )
+
+    first_block, second_block = text.split("\n\n", 1)
+    assert "помощник: свободно\nпринести &lt;чай&gt;" in first_block
+    assert "принести" not in second_block
+
+
 def test_schedule_text_uses_name_when_username_is_missing():
     config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
     occurrence = next_occurrences(config, today=date(2026, 9, 6))[0]

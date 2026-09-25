@@ -126,7 +126,9 @@ def format_schedule_text(
     occurrences: Iterable[Occurrence],
     signups: Mapping[tuple[str, str, str], Mapping[str, object]],
     preachers: Mapping[tuple[str, str], str],
+    comments: Mapping[tuple[str, str], str] | None = None,
 ) -> str:
+    comments = comments or {}
     occurrences = sorted(occurrences, key=lambda item: (item.service_date, item.service.order))
     grouped: dict[date, list[Occurrence]] = defaultdict(list)
     for occurrence in occurrences:
@@ -136,7 +138,7 @@ def format_schedule_text(
         return "Расписание пока пустое."
 
     if _should_group_by_week(occurrences):
-        return _format_weekly_schedule_text(occurrences, signups, preachers)
+        return _format_weekly_schedule_text(occurrences, signups, preachers, comments)
 
     lines: list[str] = []
     for service_date in sorted(grouped):
@@ -149,6 +151,9 @@ def format_schedule_text(
             for role in occurrence.service.roles:
                 signup = signups.get((occurrence.date_key, occurrence.service_key, role))
                 lines.append(f"{escape(role)}: {format_user_html(signup)}")
+            comment = comments.get((occurrence.date_key, occurrence.service_key))
+            if comment:
+                lines.append(escape(comment))
 
     return "\n".join(lines)
 
@@ -164,6 +169,7 @@ def _format_weekly_schedule_text(
     occurrences: list[Occurrence],
     signups: Mapping[tuple[str, str, str], Mapping[str, object]],
     preachers: Mapping[tuple[str, str], str],
+    comments: Mapping[tuple[str, str], str],
 ) -> str:
     weeks: dict[date, list[Occurrence]] = defaultdict(list)
     for occurrence in occurrences:
@@ -181,6 +187,9 @@ def _format_weekly_schedule_text(
             for role in occurrence.service.roles:
                 signup = signups.get((occurrence.date_key, occurrence.service_key, role))
                 lines.append(f"{escape(role)}: {format_user_html(signup)}")
+            comment = comments.get((occurrence.date_key, occurrence.service_key))
+            if comment:
+                lines.append(escape(comment))
 
     return "\n".join(lines)
 
