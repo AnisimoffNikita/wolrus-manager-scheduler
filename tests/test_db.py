@@ -1,128 +1,93 @@
-from app.config import BotConfig, ServiceTemplate
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+import sqlite3
+
+import pytest
+from telegram import User
+
+from app.config import ServiceTemplate
 from app.db import Database, SignupConflictError
-from app.schedule import next_occurrences
+from app.schedule import Occurrence
 
 
-def create_db(tmp_path):
-    db = Database(tmp_path / "bot.sqlite3")
-    db.init_schema()
-    return db
+CHAT = -100
 
 
-def add_user(db, user_id, first="Иван", last="Петров", admin=False):
-    db.create_pending_user(user_id, f"user{user_id}", first, last)
-    db.approve_user(user_id)
-    if admin:
-        db.set_admin(user_id, True)
-    return db.get_user(user_id)
+@pytest.fixture
+def scheduling(tmp_path):
+    database = Database(tmp_path / "bot.sqlite3")
+    database.init_schema()
+    database.remember(CHAT, User(1, "Иван", False, username="ivan"))
+    database.remember(CHAT, User(2, "Павел", False, username="pavel"))
+    service = ServiceTemplate("sunday", "ВС", 7, ("11:00", "14:00"), ("админ", "помощник"), 0)
+    return database, Occurrence(date(2026, 12, 6), service)
 
 
-def make_occurrences():
-    config = BotConfig(
-        bot_token="token",
-        timezone="Europe/Moscow",
-        services=(ServiceTemplate("svc_0", "4.0", 7, ("17:30",), ("админ", "помощник"), 0),),
-    )
-    return next_occurrences(config)
+def test_repeated_signup_and_failed_switch_keep_existing_assignments(scheduling):
+    database, occurrence = scheduling
+
+    assert database.assign_signup(CHAT, occurrence, "админ", 1)
+    assert not database.assign_signup(CHAT, occurrence, "админ", 1)
+    assert database.assign_signup(CHAT, occurrence, "помощник", 2)
+    with pytest.raises(SignupConflictError):
+        database.assign_signup(CHAT, occurrence, "помощник", 1)
+
+    signups, _ = database.snapshot(CHAT, [occurrence])
+    assert {key[-1]: row["telegram_id"] for key, row in signups.items()} == {"админ": 1, "помощник": 2}
+    assert not database.remove_signup(CHAT, occurrence, 1, "помощник")
+    assert database.remove_signup(CHAT, occurrence, 2, None)
+    assert database.assign_signup(CHAT, occurrence, "помощник", 1)
+    signups, _ = database.snapshot(CHAT, [occurrence])
+    assert {key[-1]: row["telegram_id"] for key, row in signups.items()} == {"помощник": 1}
 
 
-def test_schema_creation_is_idempotent(tmp_path):
-    db = create_db(tmp_path)
+def test_concurrent_signup_only_fills_a_role_once(scheduling):
+    database, occurrence = scheduling
 
-    db.init_schema()
+    def try_signup(user_id):
+        try:
+            return database.assign_signup(CHAT, occurrence, "админ", user_id)
+        except SignupConflictError:
+            return False
 
-    assert db.get_user(1) is None
-
-
-def test_signup_conflict_rejects_occupied_role(tmp_path):
-    db = create_db(tmp_path)
-    add_user(db, 1)
-    add_user(db, 2)
-    db.assign_signup("2026-09-06", "svc_0", "админ", 1)
-
-    try:
-        db.assign_signup("2026-09-06", "svc_0", "админ", 2)
-    except SignupConflictError:
-        pass
-    else:
-        raise AssertionError("expected SignupConflictError")
-
-    signups = db.get_signups_for_occurrence("2026-09-06", "svc_0")
-    assert signups["админ"]["telegram_id"] == 1
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(try_signup, (1, 2))) == [False, True]
 
 
-def test_user_can_remove_own_signup(tmp_path):
-    db = create_db(tmp_path)
-    add_user(db, 1)
-    db.assign_signup("2026-09-06", "svc_0", "админ", 1)
+def test_reassigned_username_does_not_transfer_admin_rights(scheduling):
+    database, _ = scheduling
+    database.grant_admin(CHAT, 1)
+    database.remember(CHAT, User(2, "Павел", False, username="IVAN"))
 
-    removed = db.remove_signup_by_user("2026-09-06", "svc_0", 1)
-
-    assert removed == 1
-    assert db.get_signups_for_occurrence("2026-09-06", "svc_0") == {}
-
-
-def test_admin_edit_can_clear_and_assign_existing_user(tmp_path):
-    db = create_db(tmp_path)
-    add_user(db, 1)
-    db.admin_assign_signup("2026-09-06", "svc_0", "админ", 1)
-    db.admin_assign_signup("2026-09-06", "svc_0", "помощник", 1)
-
-    signups = db.get_signups_for_occurrence("2026-09-06", "svc_0")
-    assert signups["помощник"]["telegram_id"] == 1
-    assert "админ" not in signups
-
-    removed = db.admin_clear_signup("2026-09-06", "svc_0", "помощник")
-    assert removed == 1
-    assert db.get_signups_for_occurrence("2026-09-06", "svc_0") == {}
+    assert database.member_id(CHAT, "ivan") == 2
+    assert database.is_admin(CHAT, 1)
+    assert not database.is_admin(CHAT, 2)
 
 
-def test_group_subscriptions_are_idempotent_and_removable(tmp_path):
-    db = create_db(tmp_path)
+def test_signups_preachers_and_admins_are_separate_for_each_group(scheduling):
+    database, occurrence = scheduling
+    other_chat = -200
+    database.remember(other_chat, User(1, "Иван", False, username="ivan"))
+    database.grant_admin(CHAT, 1)
+    database.assign_signup(CHAT, occurrence, "админ", 1)
+    database.set_preacher(CHAT, occurrence, "Павел")
 
-    db.add_group_subscription(-100, "group", "Old title")
-    db.add_group_subscription(-100, "supergroup", "New title")
-
-    assert db.list_group_subscribers() == [-100]
-    with db.connect() as con:
-        row = con.execute("SELECT * FROM group_subscriptions WHERE chat_id = ?", (-100,)).fetchone()
-    assert row["chat_type"] == "supergroup"
-    assert row["title"] == "New title"
-
-    db.remove_group_subscription(-100)
-
-    assert db.list_group_subscribers() == []
-
-
-def test_disabled_occurrences_are_idempotent_listed_and_removable(tmp_path):
-    db = create_db(tmp_path)
-    occurrences = make_occurrences()
-    occurrence = occurrences[0]
-
-    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
-    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
-
-    assert db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
-    assert db.list_disabled_occurrence_keys(occurrences) == {(occurrence.date_key, occurrence.service_key)}
-
-    db.enable_occurrence(occurrence.date_key, occurrence.service_key)
-
-    assert not db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
-    assert db.list_disabled_occurrence_keys(occurrences) == set()
+    assert not database.is_admin(other_chat, 1)
+    assert database.snapshot(other_chat, [occurrence]) == ({}, {})
+    assert database.assign_signup(other_chat, occurrence, "админ", 1)
+    assert database.remove_signup(other_chat, occurrence, 1, None)
+    signups, preachers = database.snapshot(CHAT, [occurrence])
+    assert len(signups) == 1
+    assert list(preachers.values()) == ["Павел"]
 
 
-def test_comments_can_be_set_updated_listed_and_deleted(tmp_path):
-    db = create_db(tmp_path)
-    occurrences = make_occurrences()
-    occurrence = occurrences[0]
+def test_legacy_database_cannot_be_opened_as_new_database(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE users (telegram_id INTEGER PRIMARY KEY)")
+    before = path.read_bytes()
 
-    db.set_comment(occurrence.date_key, occurrence.service_key, "первый комментарий")
-    db.set_comment(occurrence.date_key, occurrence.service_key, "обновленный комментарий")
+    with pytest.raises(ValueError, match="legacy database"):
+        Database(path).init_schema()
 
-    assert db.get_comment(occurrence.date_key, occurrence.service_key) == "обновленный комментарий"
-    assert db.get_comments(occurrences) == {(occurrence.date_key, occurrence.service_key): "обновленный комментарий"}
-
-    db.set_comment(occurrence.date_key, occurrence.service_key, None)
-
-    assert db.get_comment(occurrence.date_key, occurrence.service_key) is None
-    assert db.get_comments(occurrences) == {}
+    assert path.read_bytes() == before

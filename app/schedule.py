@@ -56,24 +56,8 @@ def next_occurrences(config: BotConfig, today: date | None = None, weeks: int = 
     return sorted(occurrences, key=lambda item: (item.service_date, item.service.order))
 
 
-def find_occurrence(config: BotConfig, date_key: str, service_key: str) -> Occurrence | None:
-    try:
-        service_date = date.fromisoformat(date_key)
-    except ValueError:
-        return None
-
-    for service in config.services:
-        if service.key == service_key:
-            return Occurrence(service_date=service_date, service=service)
-    return None
-
-
 def format_russian_date(value: date) -> str:
     return f"{value.day} {MONTHS_RU[value.month - 1]}"
-
-
-def format_short_date(value: date) -> str:
-    return value.strftime("%d.%m")
 
 
 def occurrence_title(occurrence: Occurrence, preacher: str | None = None) -> str:
@@ -83,28 +67,7 @@ def occurrence_title(occurrence: Occurrence, preacher: str | None = None) -> str
     return title
 
 
-def occurrence_button_text(occurrence: Occurrence, preacher: str | None = None) -> str:
-    return f"{format_short_date(occurrence.service_date)} {occurrence_title(occurrence, preacher)}"
-
-
-def format_user(row: Mapping[str, object] | None) -> str:
-    if not row:
-        return "свободно"
-
-    first_name = str(row.get("first_name") or "").strip()
-    last_name = str(row.get("last_name") or "").strip()
-    username = str(row.get("username") or "").strip()
-    full_name = " ".join(part for part in (first_name, last_name) if part).strip()
-    if not full_name:
-        full_name = f"id {row.get('telegram_id') or row.get('user_id')}"
-    if username:
-        return f"{full_name}, @{username}"
-    return full_name
-
-
-def format_user_short(row: Mapping[str, object] | None) -> str:
-    if not row:
-        return "свободно"
+def format_user_short(row: Mapping[str, object]) -> str:
     first_name = str(row.get("first_name") or "").strip()
     last_name = str(row.get("last_name") or "").strip()
     full_name = " ".join(part for part in (first_name, last_name) if part).strip()
@@ -126,72 +89,33 @@ def format_schedule_text(
     occurrences: Iterable[Occurrence],
     signups: Mapping[tuple[str, str, str], Mapping[str, object]],
     preachers: Mapping[tuple[str, str], str],
-    comments: Mapping[tuple[str, str], str] | None = None,
 ) -> str:
-    comments = comments or {}
     occurrences = sorted(occurrences, key=lambda item: (item.service_date, item.service.order))
-    grouped: dict[date, list[Occurrence]] = defaultdict(list)
-    for occurrence in occurrences:
-        grouped[occurrence.service_date].append(occurrence)
-
-    if not grouped:
+    if not occurrences:
         return "Расписание пока пустое."
 
-    if _should_group_by_week(occurrences):
-        return _format_weekly_schedule_text(occurrences, signups, preachers, comments)
-
-    lines: list[str] = []
-    for service_date in sorted(grouped):
-        if lines:
-            lines.append("")
-        lines.append(f"<b>{escape(format_russian_date(service_date))}</b>")
-        for occurrence in sorted(grouped[service_date], key=lambda item: item.service.order):
-            preacher = preachers.get((occurrence.date_key, occurrence.service_key))
-            lines.append(f"<b>{escape(occurrence_title(occurrence, preacher))}</b>")
-            for role in occurrence.service.roles:
-                signup = signups.get((occurrence.date_key, occurrence.service_key, role))
-                lines.append(f"{escape(role)}: {format_user_html(signup)}")
-            comment = comments.get((occurrence.date_key, occurrence.service_key))
-            if comment:
-                lines.append(escape(comment))
-
-    return "\n".join(lines)
-
-
-def _should_group_by_week(occurrences: list[Occurrence]) -> bool:
-    weeks: dict[date, list[Occurrence]] = defaultdict(list)
-    for occurrence in occurrences:
-        weeks[_week_start(occurrence.service_date)].append(occurrence)
-    return any(len(items) > 1 for items in weeks.values())
-
-
-def _format_weekly_schedule_text(
-    occurrences: list[Occurrence],
-    signups: Mapping[tuple[str, str, str], Mapping[str, object]],
-    preachers: Mapping[tuple[str, str], str],
-    comments: Mapping[tuple[str, str], str],
-) -> str:
     weeks: dict[date, list[Occurrence]] = defaultdict(list)
     for occurrence in occurrences:
         weeks[_week_start(occurrence.service_date)].append(occurrence)
 
-    lines: list[str] = []
-    for week_start in sorted(weeks):
-        week_occurrences = sorted(weeks[week_start], key=lambda item: (item.service_date, item.service.order))
-        if lines:
-            lines.append("")
-
+    weekly = any(len(items) > 1 for items in weeks.values())
+    blocks: list[str] = []
+    for week_occurrences in weeks.values():
+        lines: list[str] = []
         for occurrence in week_occurrences:
+            local_date = escape(format_russian_date(occurrence.service_date))
             preacher = preachers.get((occurrence.date_key, occurrence.service_key))
-            lines.append(f"<b>{escape(format_russian_date(occurrence.service_date))}, {escape(occurrence_title(occurrence, preacher))}</b>")
+            title = escape(occurrence_title(occurrence, preacher))
+            if weekly:
+                lines.append(f"<b>{local_date}, {title}</b>")
+            else:
+                lines.extend((f"<b>{local_date}</b>", f"<b>{title}</b>"))
             for role in occurrence.service.roles:
                 signup = signups.get((occurrence.date_key, occurrence.service_key, role))
                 lines.append(f"{escape(role)}: {format_user_html(signup)}")
-            comment = comments.get((occurrence.date_key, occurrence.service_key))
-            if comment:
-                lines.append(escape(comment))
+        blocks.append("\n".join(lines))
 
-    return "\n".join(lines)
+    return "\n\n".join(blocks)
 
 
 def _week_start(value: date) -> date:

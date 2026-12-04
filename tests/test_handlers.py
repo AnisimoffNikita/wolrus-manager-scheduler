@@ -1,621 +1,393 @@
 import asyncio
+from collections import deque
+import json
+import re
+
+import httpx
+import pytest
+from telegram import Update, User
+from telegram.request import HTTPXRequest
 
 from app.config import BotConfig, ServiceTemplate
-from app.db import Database
-from app.handlers import BotHandlers
-from app.schedule import format_short_date, next_occurrences
-
-
-class FakeUser:
-    def __init__(self, user_id, username="user", first_name="Test", last_name="User"):
-        self.id = user_id
-        self.username = username
-        self.first_name = first_name
-        self.last_name = last_name
-
-
-class FakeChat:
-    def __init__(self, chat_type="private", chat_id=1, title=None):
-        self.type = chat_type
-        self.id = chat_id
-        self.title = title
-
-
-class FakeMessage:
-    def __init__(self, text=""):
-        self.text = text
-        self.replies = []
-
-    async def reply_text(self, text, **kwargs):
-        self.replies.append(("text", text, kwargs))
-
-    async def reply_html(self, text, **kwargs):
-        self.replies.append(("html", text, kwargs))
-
-
-class FakeQuery:
-    def __init__(self, data, from_user):
-        self.data = data
-        self.from_user = from_user
-        self.edits = []
-        self.answers = []
-
-    async def answer(self, *args, **kwargs):
-        self.answers.append((args, kwargs))
-
-    async def edit_message_text(self, text, **kwargs):
-        self.edits.append((text, kwargs))
-
-
-class FakeBot:
-    def __init__(self):
-        self.edits = []
-        self.sent = []
-        self.commands = []
-
-    async def edit_message_text(self, text, **kwargs):
-        self.edits.append((text, kwargs))
-
-    async def send_message(self, user_id, text, **kwargs):
-        self.sent.append((user_id, text, kwargs))
-
-    async def set_my_commands(self, commands, **kwargs):
-        self.commands.append((tuple(command.command for command in commands), kwargs.get("scope")))
-
-
-class FakeContext:
-    def __init__(self):
-        self.user_data = {}
-        self.bot = FakeBot()
-
-
-class FakeUpdate:
-    def __init__(self, user, chat, message=None, callback_query=None):
-        self.effective_user = user
-        self.effective_chat = chat
-        self.effective_message = message
-        self.callback_query = callback_query
-
-
-def make_handlers(tmp_path, root_id=100):
-    db = Database(tmp_path / "bot.sqlite3")
-    db.init_schema()
-    config = BotConfig(
-        bot_token="token",
-        timezone="Europe/Moscow",
-        services=(ServiceTemplate("svc_0", "4.0", 7, ("17:30",), ("админ", "помощник"), 0),),
-    )
-    return BotHandlers(db, config, root_id), db
-
-
-def keyboard_callback_data(markup):
-    return [button.callback_data for row in markup.inline_keyboard for button in row]
-
-
-def test_registration_approval_edits_saved_admin_messages(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    db.create_pending_user(200, "newbie", "Иван", "Петров")
-    db.add_approval_message(200, 100, 100, 55)
-    query = FakeQuery("reg:a:200", FakeUser(100, "root"))
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.approval_callback(update, context))
-
-    assert db.get_user(200)["status"] == "approved"
-    assert context.bot.edits
-    assert "Пользователь одобрен: Иван Петров, @newbie" in context.bot.edits[0][0]
-    assert context.bot.sent == [(200, "Ваша заявка одобрена. Теперь можно пользоваться /docs, /schedule и /serve.", {})]
-    assert context.bot.commands[-1][0] == ("docs", "schedule", "serve")
-    assert context.bot.commands[-1][1].chat_id == 200
-
-
-def test_blocked_user_is_rejected_even_in_group_schedule(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "blocked", "Bad", "User")
-    db.block_user(200)
-    message = FakeMessage("/schedule")
-    update = FakeUpdate(FakeUser(200, "blocked"), FakeChat("group"), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.schedule_command(update, context))
-
-    assert message.replies[0][1] == "Доступ заблокирован."
-
-
-def test_group_schedule_works_without_registration(tmp_path):
-    handlers, _db = make_handlers(tmp_path)
-    message = FakeMessage("/schedule")
-    update = FakeUpdate(FakeUser(300, "guest"), FakeChat("group"), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.schedule_command(update, context))
-
-    assert message.replies[0][0] == "html"
-    assert "4.0" in message.replies[0][1]
-
-
-def test_start_for_new_user_sends_short_docs(tmp_path):
-    handlers, _db = make_handlers(tmp_path)
-    message = FakeMessage("/start")
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.start_command(update, context))
-
-    assert context.user_data["awaiting"] == "registration_name"
-    assert "Полная инструкция: /docs" in message.replies[0][1]
-    assert "Введите имя и фамилию" in message.replies[0][1]
-
-
-def test_docs_command_is_available_before_approval(tmp_path):
-    handlers, _db = make_handlers(tmp_path)
-    message = FakeMessage("/docs")
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.docs_command(update, context))
-
-    assert message.replies[0][0] == "text"
-    assert "Инструкция для пользователей" in message.replies[0][1]
-    assert "/serve - отметиться" in message.replies[0][1]
-
-
-def test_docs_command_rejects_blocked_user(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "blocked", "Bad", "User")
-    db.block_user(200)
-    message = FakeMessage("/docs")
-    update = FakeUpdate(FakeUser(200, "blocked"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.docs_command(update, context))
-
-    assert message.replies[0][1] == "Доступ заблокирован."
-
-
-def test_serve_signup_removes_inline_menu_after_success(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    occurrence = next_occurrences(handlers.config)[0]
-    query = FakeQuery(f"s:r:{occurrence.date_key}:{occurrence.service_key}:0", FakeUser(200, "user"))
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.serve_callback(update, context))
-
-    assert db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key)["админ"]["telegram_id"] == 200
-    text, kwargs = query.edits[-1]
-    assert text == f"Готово: админ на {format_short_date(occurrence.service_date)} 4.0."
-    assert "reply_markup" not in kwargs
-
-
-def test_serve_unserve_removes_inline_menu_after_success(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    occurrence = next_occurrences(handlers.config)[0]
-    db.assign_signup(occurrence.date_key, occurrence.service_key, "админ", 200)
-    query = FakeQuery(f"s:u:{occurrence.date_key}:{occurrence.service_key}", FakeUser(200, "user"))
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.serve_callback(update, context))
-
-    assert db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key) == {}
-    text, kwargs = query.edits[-1]
-    assert text == f"Отметка снята: {format_short_date(occurrence.service_date)} 4.0."
-    assert "reply_markup" not in kwargs
-
-
-def test_root_cannot_be_blocked_or_demoted(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    query = FakeQuery("u:act:block:users:100:0", FakeUser(100, "root"))
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.user_callback(update, context))
-
-    assert db.get_user(100)["status"] == "approved"
-    assert query.edits[0][0] == "Root admin нельзя заблокировать или разжаловать."
-
-
-def test_root_start_sets_admin_commands(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    message = FakeMessage("/start")
-    update = FakeUpdate(FakeUser(100, "root", "Root", "Admin"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.start_command(update, context))
-
-    assert db.get_user(100)["app_role"] == "admin"
-    assert context.bot.commands[-1][0] == (
-        "docs",
-        "schedule",
-        "serve",
-        "users",
-        "admins",
-        "blocked",
-        "subscribe",
-        "unsubscribe",
-        "set_preacher",
-        "comment",
-        "edit",
-        "disable",
-        "enable",
-    )
-    assert context.bot.commands[-1][1].chat_id == 100
-
-
-def test_admin_role_changes_update_command_menu(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    context = FakeContext()
-
-    make_admin_query = FakeQuery("u:act:make_admin:users:200:0", FakeUser(100, "root"))
-    make_admin_update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=make_admin_query)
-    asyncio.run(handlers.user_callback(make_admin_update, context))
-
-    assert context.bot.commands[-1][0] == (
-        "docs",
-        "schedule",
-        "serve",
-        "users",
-        "admins",
-        "blocked",
-        "subscribe",
-        "unsubscribe",
-        "set_preacher",
-        "comment",
-        "edit",
-        "disable",
-        "enable",
-    )
-    assert context.bot.commands[-1][1].chat_id == 200
-
-    remove_admin_query = FakeQuery("u:act:remove_admin:users:200:0", FakeUser(100, "root"))
-    remove_admin_update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=remove_admin_query)
-    asyncio.run(handlers.user_callback(remove_admin_update, context))
-
-    assert context.bot.commands[-1][0] == ("docs", "schedule", "serve")
-    assert context.bot.commands[-1][1].chat_id == 200
-
-
-def test_block_and_unblock_update_command_menu(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    context = FakeContext()
-
-    block_query = FakeQuery("u:act:block:users:200:0", FakeUser(100, "root"))
-    block_update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=block_query)
-    asyncio.run(handlers.user_callback(block_update, context))
-
-    assert context.bot.commands[-1][0] == ()
-    assert context.bot.commands[-1][1].chat_id == 200
-
-    unblock_query = FakeQuery("u:act:unblock:blocked:200:0", FakeUser(100, "root"))
-    unblock_update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=unblock_query)
-    asyncio.run(handlers.user_callback(unblock_update, context))
-
-    assert context.bot.commands[-1][0] == ("docs", "schedule", "serve")
-    assert context.bot.commands[-1][1].chat_id == 200
-
-
-def test_users_menu_approve_notifies_user(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    query = FakeQuery("u:act:approve:users:200:0", FakeUser(100, "root"))
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.user_callback(update, context))
-
-    assert db.get_user(200)["status"] == "approved"
-    assert context.bot.sent == [(200, "Ваша заявка одобрена. Теперь можно пользоваться /docs, /schedule и /serve.", {})]
-
-
-def test_disable_command_shows_active_occurrences_for_admin(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    occurrence = next_occurrences(handlers.config)[0]
-    message = FakeMessage("/disable")
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.disable_command(update, context))
-
-    kind, text, kwargs = message.replies[0]
-    assert kind == "text"
-    assert text == "Выберите собрание, чтобы закрыть отметки:"
-    assert f"occ:d:{occurrence.date_key}:{occurrence.service_key}" in keyboard_callback_data(kwargs["reply_markup"])
-
-
-def test_disable_callback_closes_occurrence(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    occurrence = next_occurrences(handlers.config)[0]
-    query = FakeQuery(f"occ:d:{occurrence.date_key}:{occurrence.service_key}", FakeUser(100, "root"))
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.occurrence_status_callback(update, context))
-
-    assert db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
-    assert query.edits == [(f"Ок, отметки закрыты: {format_short_date(occurrence.service_date)} 4.0.", {})]
-
-
-def test_serve_command_hides_disabled_occurrence(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    occurrences = next_occurrences(handlers.config)
-    disabled = occurrences[0]
-    visible = occurrences[1]
-    db.disable_occurrence(disabled.date_key, disabled.service_key)
-    message = FakeMessage("/serve")
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.serve_command(update, context))
-
-    callback_data = keyboard_callback_data(message.replies[0][2]["reply_markup"])
-    assert f"s:o:{disabled.date_key}:{disabled.service_key}" not in callback_data
-    assert f"s:o:{visible.date_key}:{visible.service_key}" in callback_data
-
-
-def test_serve_callback_rejects_disabled_occurrence_assignment(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    occurrence = next_occurrences(handlers.config)[0]
-    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
-    query = FakeQuery(f"s:r:{occurrence.date_key}:{occurrence.service_key}:0", FakeUser(200, "user"))
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.serve_callback(update, context))
-
-    assert db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key) == {}
-    assert query.edits == [("Отметки на это собрание закрыты.", {})]
-
-
-def test_serve_callback_rejects_disabled_occurrence_unserve(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    occurrence = next_occurrences(handlers.config)[0]
-    db.assign_signup(occurrence.date_key, occurrence.service_key, "админ", 200)
-    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
-    query = FakeQuery(f"s:u:{occurrence.date_key}:{occurrence.service_key}", FakeUser(200, "user"))
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.serve_callback(update, context))
-
-    assert "админ" in db.get_signups_for_occurrence(occurrence.date_key, occurrence.service_key)
-    assert query.edits == [("Отметки на это собрание закрыты.", {})]
-
-
-def test_enable_command_shows_disabled_occurrences_and_opens_selected(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    occurrence = next_occurrences(handlers.config)[0]
-    db.disable_occurrence(occurrence.date_key, occurrence.service_key)
-    message = FakeMessage("/enable")
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.enable_command(update, context))
-
-    kind, text, kwargs = message.replies[0]
-    assert kind == "text"
-    assert text == "Выберите собрание, чтобы открыть отметки:"
-    assert f"occ:e:{occurrence.date_key}:{occurrence.service_key}" in keyboard_callback_data(kwargs["reply_markup"])
-
-    query = FakeQuery(f"occ:e:{occurrence.date_key}:{occurrence.service_key}", FakeUser(100, "root"))
-    callback_update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
-    asyncio.run(handlers.occurrence_status_callback(callback_update, context))
-
-    assert not db.is_occurrence_disabled(occurrence.date_key, occurrence.service_key)
-    assert query.edits == [(f"Ок, отметки открыты: {format_short_date(occurrence.service_date)} 4.0.", {})]
-
-
-def test_disable_command_rejects_non_admin(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    message = FakeMessage("/disable")
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.disable_command(update, context))
-
-    assert message.replies == [("text", "Команда доступна только администраторам.", {})]
-
-
-def test_comment_command_shows_occurrences_for_admin(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    occurrence = next_occurrences(handlers.config)[0]
-    message = FakeMessage("/comment")
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.comment_command(update, context))
-
-    kind, text, kwargs = message.replies[0]
-    assert kind == "text"
-    assert text == "Выберите собрание для комментария:"
-    assert f"com:s:{occurrence.date_key}:{occurrence.service_key}" in keyboard_callback_data(kwargs["reply_markup"])
-
-
-def test_comment_callback_saves_target_and_asks_for_text(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    occurrence = next_occurrences(handlers.config)[0]
-    db.set_comment(occurrence.date_key, occurrence.service_key, "старый комментарий")
-    query = FakeQuery(f"com:s:{occurrence.date_key}:{occurrence.service_key}", FakeUser(100, "root"))
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), callback_query=query)
-    context = FakeContext()
-
-    asyncio.run(handlers.comment_callback(update, context))
-
-    assert context.user_data["awaiting"] == "comment_text"
-    assert context.user_data["comment_target"] == (occurrence.date_key, occurrence.service_key)
-    assert "Введите комментарий" in query.edits[0][0]
-    assert "старый комментарий" in query.edits[0][0]
-
-
-def test_comment_text_saves_comment(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    occurrence = next_occurrences(handlers.config)[0]
-    context = FakeContext()
-    context.user_data["awaiting"] = "comment_text"
-    context.user_data["comment_target"] = (occurrence.date_key, occurrence.service_key)
-    message = FakeMessage("новый\nкомментарий")
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
-
-    asyncio.run(handlers.text_message(update, context))
-
-    assert db.get_comment(occurrence.date_key, occurrence.service_key) == "новый\nкомментарий"
-    assert "awaiting" not in context.user_data
-    assert "comment_target" not in context.user_data
-    assert message.replies == [(("text", f"Комментарий установлен для {format_short_date(occurrence.service_date)} 4.0.", {}))]
-
-
-def test_comment_text_dash_deletes_comment(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    occurrence = next_occurrences(handlers.config)[0]
-    db.set_comment(occurrence.date_key, occurrence.service_key, "старый комментарий")
-    context = FakeContext()
-    context.user_data["awaiting"] = "comment_text"
-    context.user_data["comment_target"] = (occurrence.date_key, occurrence.service_key)
-    message = FakeMessage("-")
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat(), message=message)
-
-    asyncio.run(handlers.text_message(update, context))
-
-    assert db.get_comment(occurrence.date_key, occurrence.service_key) is None
-    assert message.replies == [(("text", f"Комментарий удален для {format_short_date(occurrence.service_date)} 4.0.", {}))]
-
-
-def test_comment_command_rejects_non_admin(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    message = FakeMessage("/comment")
-    update = FakeUpdate(FakeUser(200, "user"), FakeChat(), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.comment_command(update, context))
-
-    assert message.replies == [("text", "Команда доступна только администраторам.", {})]
-
-
-def test_bot_admin_can_subscribe_group_chat(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "admin", "Анна", "Админ")
-    db.approve_user(200)
-    db.set_admin(200, True)
-    message = FakeMessage("/subscribe")
-    update = FakeUpdate(FakeUser(200, "admin"), FakeChat("supergroup", -100, "Служение"), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.subscribe_command(update, context))
-
-    assert db.list_group_subscribers() == [-100]
-    assert message.replies == [("text", "Ок, чат подписан.", {})]
-
-
-def test_root_admin_can_subscribe_group_chat_without_user_row(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    message = FakeMessage("/subscribe")
-    update = FakeUpdate(FakeUser(100, "root"), FakeChat("group", -101, "Root group"), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.subscribe_command(update, context))
-
-    assert db.list_group_subscribers() == [-101]
-    assert message.replies == [("text", "Ок, чат подписан.", {})]
-
-
-def test_non_bot_admin_group_subscribe_and_unsubscribe_are_silent(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "user", "Иван", "Петров")
-    db.approve_user(200)
-    subscribe_message = FakeMessage("/subscribe")
-    subscribe_update = FakeUpdate(FakeUser(200, "user"), FakeChat("group", -100, "Group"), message=subscribe_message)
-    context = FakeContext()
-
-    asyncio.run(handlers.subscribe_command(subscribe_update, context))
-
-    assert db.list_group_subscribers() == []
-    assert subscribe_message.replies == []
-
-    db.add_group_subscription(-100, "group", "Group")
-    unsubscribe_message = FakeMessage("/unsubscribe")
-    unsubscribe_update = FakeUpdate(FakeUser(200, "user"), FakeChat("group", -100, "Group"), message=unsubscribe_message)
-
-    asyncio.run(handlers.unsubscribe_command(unsubscribe_update, context))
-
-    assert db.list_group_subscribers() == [-100]
-    assert unsubscribe_message.replies == []
-
-
-def test_bot_admin_can_unsubscribe_group_chat(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "admin", "Анна", "Админ")
-    db.approve_user(200)
-    db.set_admin(200, True)
-    db.add_group_subscription(-100, "group", "Group")
-    message = FakeMessage("/unsubscribe")
-    update = FakeUpdate(FakeUser(200, "admin"), FakeChat("group", -100, "Group"), message=message)
-    context = FakeContext()
-
-    asyncio.run(handlers.unsubscribe_command(update, context))
-
-    assert db.list_group_subscribers() == []
-    assert message.replies == [("text", "Ок, чат отписан.", {})]
-
-
-def test_private_admin_subscribe_and_unsubscribe_still_work(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.create_pending_user(200, "admin", "Анна", "Админ")
-    db.approve_user(200)
-    db.set_admin(200, True)
-    context = FakeContext()
-
-    subscribe_message = FakeMessage("/subscribe")
-    subscribe_update = FakeUpdate(FakeUser(200, "admin"), FakeChat(), message=subscribe_message)
-    asyncio.run(handlers.subscribe_command(subscribe_update, context))
-
-    assert db.list_subscribers() == [200]
-    assert subscribe_message.replies == [("text", "Подписка на изменения расписания включена.", {})]
-
-    unsubscribe_message = FakeMessage("/unsubscribe")
-    unsubscribe_update = FakeUpdate(FakeUser(200, "admin"), FakeChat(), message=unsubscribe_message)
-    asyncio.run(handlers.unsubscribe_command(unsubscribe_update, context))
-
-    assert db.list_subscribers() == []
-    assert unsubscribe_message.replies == [("text", "Подписка отключена.", {})]
-
-
-def test_schedule_change_notifications_include_group_subscribers(tmp_path):
-    handlers, db = make_handlers(tmp_path)
-    db.ensure_root_user(100, "root", "Root", "Admin")
-    db.add_subscription(100)
-    db.add_group_subscription(-100, "group", "Group")
-    context = FakeContext()
-
-    asyncio.run(handlers._notify_schedule_change(context, "Расписание изменено."))
-
-    assert context.bot.sent == [
-        (100, "Расписание изменено.", {}),
-        (-100, "Расписание изменено.", {}),
+from app.db import Database, UNCONNECTED_SCHEDULE
+from app.main import build_application
+from app.schedule import next_occurrences
+
+
+GROUP = -1000000000101
+OTHER_GROUP = -1000000000102
+BOT = {"id": 101, "first_name": "Scheduler", "is_bot": True, "username": "schedule_bot"}
+ROOT = {"id": 102, "first_name": "Администратор", "is_bot": False, "username": "root"}
+IVAN = {"id": 103, "first_name": "Иван", "is_bot": False, "username": "ivan"}
+PAVEL = {"id": 104, "first_name": "Павел", "is_bot": False, "username": "pavel"}
+GROUP_HINT = "Я работаю только в групповом чате собрания."
+
+
+def message(text, user, chat_id=GROUP, *, kind="supergroup", reply_to=None):
+    chat = {"id": chat_id, "type": kind}
+    entities = [
+        {
+            "type": "mention",
+            "offset": len(text[:match.start()].encode("utf-16-le")) // 2,
+            "length": len(match[0]),
+        }
+        for match in re.finditer(r"@[a-zA-Z0-9_]+", text)
     ]
+    result = {"message_id": 1, "date": 1700000000, "chat": chat, "from": user, "text": text, "entities": entities}
+    if reply_to is not None:
+        result["reply_to_message"] = reply_to
+    return result
+
+
+def membership(chat_id, old="left", new="member"):
+    return {
+        "my_chat_member": {
+            "chat": {"id": chat_id, "type": "supergroup"},
+            "from": ROOT,
+            "date": 1700000000,
+            "old_chat_member": {"status": old, "user": BOT},
+            "new_chat_member": {"status": new, "user": BOT},
+        },
+    }
+
+
+def private(text, user):
+    return message(text, user, user["id"], kind="private")
+
+
+def intent(action, events=(), **fields):
+    return {"action": action, "events": list(events), **fields}
+
+
+class GroupBot:
+    def __init__(self, path):
+        self.config = BotConfig(
+            bot_token="101:fake",
+            aitunnel_api_key="test-key",
+            root_admin_id=ROOT["id"],
+            timezone="Europe/Moscow",
+            services=(ServiceTemplate("sunday", "4.0", 7, ("11:00", "14:00"), ("админ", "помощник"), 0),),
+            ai_model="chosen-test-model",
+            sqlite_path=str(path),
+        )
+        self.db = Database(path)
+        self.profiles = {user["id"]: user for user in (ROOT, IVAN, PAVEL)}
+        self.admins = {}
+        self.responses = deque()
+        self.sent = []
+        self.ai_inputs = []
+        self.member_lookups = []
+        self.member_status = {}
+        self.private_lookups = []
+
+    async def telegram(self, url, method, request_data=None, **_timeouts):
+        endpoint = url.rsplit("/", 1)[-1]
+        params = request_data.parameters if request_data else {}
+        if endpoint == "getMe":
+            result = BOT
+        elif endpoint == "getChatMember":
+            self.member_lookups.append((params["chat_id"], params["user_id"]))
+            result = {
+                "status": self.member_status.get(params["user_id"], "member"),
+                "user": self.profiles[params["user_id"]],
+            }
+        elif endpoint == "getChat":
+            self.private_lookups.append(params["chat_id"])
+            result = {
+                **self.profiles[params["chat_id"]],
+                "type": "private",
+                "accent_color_id": 1,
+                "max_reaction_count": 1,
+                "accepted_gift_types": {
+                    "unlimited_gifts": False, "limited_gifts": False, "unique_gifts": False,
+                    "premium_subscription": False, "gifts_from_channels": False,
+                },
+            }
+        elif endpoint == "getChatAdministrators":
+            result = [{"status": "creator", "user": user, "is_anonymous": False} for user in self.admins.get(params["chat_id"], ())]
+        elif endpoint == "sendMessage":
+            self.sent.append(params)
+            result = message(params["text"], BOT, params["chat_id"])
+        else:
+            raise AssertionError(f"Unexpected Telegram call: {endpoint}")
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    async def ai(self, url, *, headers, json):
+        assert url == "https://api.aitunnel.ru/v1/chat/completions"
+        assert headers == {"Authorization": "Bearer test-key"}
+        assert json["model"] == self.config.ai_model
+        self.ai_inputs.append(json["messages"][-1]["content"])
+        result = self.responses.popleft()
+        request = httpx.Request("POST", url)
+        if isinstance(result, int):
+            return httpx.Response(result, request=request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": result}}]}, request=request)
+
+    def run(self, messages, responses, *, connect=True):
+        self.responses.extend(json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else item for item in responses)
+
+        async def run_updates():
+            application = build_application(self.config)
+            async with application:
+                updates = [membership(GROUP)] if connect else []
+                updates.extend(data if "my_chat_member" in data else {"message": data} for data in messages)
+                for index, data in enumerate(updates, start=1):
+                    await application.process_update(Update.de_json({"update_id": index, **data}, application.bot))
+            await application.post_shutdown(application)
+
+        asyncio.run(run_updates())
+        assert not self.responses
+
+    def snapshot(self, chat_id=GROUP):
+        return self.db.snapshot(chat_id, next_occurrences(self.config))
+
+
+@pytest.fixture
+def bot(monkeypatch, tmp_path):
+    harness = GroupBot(tmp_path / "scheduler.sqlite3")
+
+    async def telegram_request(_client, *args, **kwargs):
+        return await harness.telegram(*args, **kwargs)
+
+    async def ai_request(_client, *args, **kwargs):
+        return await harness.ai(*args, **kwargs)
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", telegram_request)
+    monkeypatch.setattr(httpx.AsyncClient, "post", ai_request)
+    return harness
+
+
+def test_group_activation_ignores_requests_from_other_groups(bot):
+    bot.run(
+        [
+            message("Привет", IVAN),
+            message("/schedule@schedule_bot", IVAN),
+            message("👋 @schedule_bot запиши меня помощником", IVAN),
+            message("@schedule_bot покажи расписание", PAVEL, OTHER_GROUP),
+            message("покажи расписание", IVAN, reply_to=message("ответ", BOT)),
+            message("сними мою отметку", IVAN, reply_to=message("расписание", BOT)),
+        ],
+        [
+            intent("signup", [1], role="помощник", target="self"),
+            intent("schedule", [1]),
+            intent("cancel", [1], target="self"),
+        ],
+    )
+
+    assert len(bot.ai_inputs) == 3
+    assert "@schedule_bot" not in bot.ai_inputs[0]
+    assert len(bot.sent) == 3
+    assert {sent["chat_id"] for sent in bot.sent} == {GROUP}
+    assert "помощник: @ivan" in bot.sent[1]["text"]
+    assert "снята" in bot.sent[2]["text"]
+    assert bot.snapshot() == ({}, {})
+
+
+def test_user_cannot_change_others_or_preacher_or_admin_rights(bot):
+    bot.run(
+        [
+            message("Всем привет", PAVEL),
+            message("@schedule_bot запиши меня помощником", PAVEL),
+            message("@schedule_bot сними @pavel", IVAN),
+            message("@schedule_bot запиши @pavel админом", IVAN),
+            message("@schedule_bot проповедник в воскресенье — Павел", IVAN),
+            message("@schedule_bot сделай @pavel админом", IVAN),
+        ],
+        [
+            intent("signup", [1], role="помощник", target="self"),
+            intent("cancel", [1], target="@pavel"),
+            intent("signup", [1], target="self", role="админ"),
+            intent("set_preacher", [1], preacher="Павел"),
+        ],
+    )
+
+    signups, preachers = bot.snapshot()
+    assert [(key[-1], user["telegram_id"]) for key, user in signups.items()] == [("помощник", PAVEL["id"])]
+    assert preachers == {}
+    assert not bot.db.is_admin(GROUP, PAVEL["id"])
+    assert bot.member_lookups == []
+    assert sum("доступно админам" in response["text"] for response in bot.sent) == 3
+
+
+def test_group_admin_can_delegate_then_assignee_can_manage_the_same_group(bot):
+    bot.admins[GROUP] = [PAVEL]
+    bot.run(
+        [
+            message("Всем привет", IVAN),
+            message("@schedule_bot сделай @ivan админом", PAVEL),
+            message("@schedule_bot запиши @pavel помощником", IVAN),
+            message("@schedule_bot проповедник на воскресенье — Павел Иванов", IVAN),
+            message("@schedule_bot кто служит в воскресенье?", PAVEL),
+            message("@schedule_bot сними отметку на воскресенье", IVAN, reply_to=message("Привет", PAVEL)),
+            message("@schedule_bot убери проповедника в воскресенье", IVAN, OTHER_GROUP),
+        ],
+        [
+            intent("signup", [1], role="помощник", target="@pavel"),
+            intent("set_preacher", [1], preacher="Павел Иванов"),
+            intent("schedule", [1]),
+            intent("cancel", [1], target="reply"),
+        ],
+    )
+
+    assert bot.db.is_admin(GROUP, IVAN["id"])
+    assert not bot.db.is_admin(OTHER_GROUP, IVAN["id"])
+    assert bot.member_lookups == [(GROUP, IVAN["id"]), (GROUP, PAVEL["id"])]
+    assert "4.0 Павел Иванов</b>" in bot.sent[3]["text"]
+    assert "помощник: @pavel" in bot.sent[3]["text"]
+    assert {sent["chat_id"] for sent in bot.sent} == {GROUP}
+    assert bot.snapshot() == ({}, {(next_occurrences(bot.config)[0].date_key, "sunday"): "Павел Иванов"})
+
+
+def test_renamed_user_does_not_get_rights_by_old_nick(bot):
+    bot.profiles[IVAN["id"]] = {**IVAN, "username": "new_ivan"}
+    bot.run([message("Всем привет", IVAN), message("@schedule_bot сделай @ivan админом", ROOT)], [])
+
+    assert "сменил ник" in bot.sent[-1]["text"]
+    assert bot.db.member_id(GROUP, "ivan") is None
+    assert not bot.db.is_admin(GROUP, IVAN["id"])
+
+
+def test_first_join_gets_seeded_schedule_and_survives_restart(bot):
+    bot.db.init_schema()
+    occurrence = next_occurrences(bot.config)[0]
+    bot.db.remember(UNCONNECTED_SCHEDULE, User.de_json(IVAN, None))
+    bot.db.assign_signup(UNCONNECTED_SCHEDULE, occurrence, "помощник", IVAN["id"])
+    bot.db.set_preacher(UNCONNECTED_SCHEDULE, occurrence, "Андрей")
+
+    bot.run([membership(GROUP), membership(OTHER_GROUP), membership(GROUP, "member", "left")], [], connect=False)
+    bot.run(
+        [
+            message("@schedule_bot расписание", PAVEL, OTHER_GROUP),
+            message("@schedule_bot расписание", PAVEL),
+        ],
+        [intent("schedule", [1])],
+        connect=False,
+    )
+
+    assert bot.db.connected_chat_id() == GROUP
+    assert bot.snapshot(UNCONNECTED_SCHEDULE) == ({}, {})
+    assert "4.0 Андрей</b>" in bot.sent[0]["text"]
+    assert "помощник: @ivan" in bot.sent[0]["text"]
+
+
+def test_configured_root_can_connect_an_existing_group(bot):
+    bot.run(
+        [
+            message("@schedule_bot расписание", IVAN),
+            message("@schedule_bot расписание", ROOT, OTHER_GROUP),
+            message("@schedule_bot расписание", ROOT),
+        ],
+        [intent("schedule", [1])],
+        connect=False,
+    )
+
+    assert bot.db.connected_chat_id() == OTHER_GROUP
+    assert [sent["chat_id"] for sent in bot.sent] == [OTHER_GROUP]
+
+
+def test_root_can_manage_and_delegate_the_seed_schedule_before_a_group_connects(bot):
+    bot.db.init_schema()
+    bot.db.remember(UNCONNECTED_SCHEDULE, User.de_json(IVAN, None))
+    bot.run(
+        [
+            private("Покажи расписание", PAVEL),
+            private("Запиши @ivan помощником на воскресенье", ROOT),
+            private("Сделай @ivan админом", ROOT),
+            private("Проповедник в воскресенье — Андрей", ROOT),
+            private("Покажи расписание", IVAN),
+        ],
+        [intent("signup", [1], role="помощник", target="@ivan"), intent("set_preacher", [1], preacher="Андрей")],
+        connect=False,
+    )
+
+    assert bot.db.connected_chat_id() is None
+    assert bot.db.is_admin(UNCONNECTED_SCHEDULE, IVAN["id"])
+    assert bot.private_lookups == [IVAN["id"], IVAN["id"]]
+    assert [sent["chat_id"] for sent in bot.sent] == [PAVEL["id"], ROOT["id"], ROOT["id"], ROOT["id"], IVAN["id"]]
+    assert bot.sent[0]["text"] == bot.sent[-1]["text"] == GROUP_HINT
+    bot.run(
+        [membership(GROUP), private("Покажи расписание", IVAN)],
+        [intent("schedule", [1])],
+        connect=False,
+    )
+    assert bot.db.connected_chat_id() == GROUP
+    assert bot.db.is_admin(GROUP, IVAN["id"])
+    assert bot.member_lookups == [(GROUP, IVAN["id"])]
+    assert bot.sent[-1]["chat_id"] == IVAN["id"]
+    assert "помощник: @ivan" in bot.sent[-1]["text"]
+    assert "4.0 Андрей</b>" in bot.sent[-1]["text"]
+
+
+def test_group_admin_private_changes_appear_in_group_and_replies_stay_private(bot):
+    bot.admins[GROUP] = [PAVEL]
+    bot.run(
+        [
+            message("Привет", IVAN),
+            private("Запиши @ivan помощником на воскресенье", PAVEL),
+            private("Сделай @ivan админом", PAVEL),
+            message("@schedule_bot покажи расписание", IVAN),
+            private("Сними @ivan с воскресенья", PAVEL),
+            private("Покажи расписание", IVAN),
+        ],
+        [
+            intent("signup", [1], role="помощник", target="@ivan"),
+            intent("schedule", [1]),
+            intent("cancel", [1], target="@ivan"),
+            intent("schedule", [1]),
+        ],
+    )
+
+    assert [sent["chat_id"] for sent in bot.sent] == [PAVEL["id"], PAVEL["id"], GROUP, PAVEL["id"], IVAN["id"]]
+    assert "помощник: @ivan" in bot.sent[2]["text"]
+    assert "помощник: свободно" in bot.sent[-1]["text"]
+    assert bot.db.is_admin(GROUP, IVAN["id"])
+    assert bot.member_lookups == [(GROUP, IVAN["id"])] * 4
+    assert bot.snapshot(PAVEL["id"]) == ({}, {})
+
+
+def test_departed_delegated_admin_cannot_read_schedule_in_private(bot):
+    bot.db.init_schema()
+    bot.db.connect_chat(GROUP)
+    bot.db.remember(GROUP, User.de_json(IVAN, None))
+    bot.db.grant_admin(GROUP, IVAN["id"])
+    bot.member_status[IVAN["id"]] = "left"
+    bot.run([private("Покажи расписание", IVAN)], [], connect=False)
+
+    assert bot.member_lookups == [(GROUP, IVAN["id"])]
+    assert [(sent["chat_id"], sent["text"]) for sent in bot.sent] == [(IVAN["id"], GROUP_HINT)]
+    assert not bot.ai_inputs
+
+
+def test_nonadmin_gets_group_hint_for_private_text_and_start(bot):
+    bot.run([private("/start", IVAN), private("Покажи расписание", IVAN)], [])
+
+    assert [(sent["chat_id"], sent["text"]) for sent in bot.sent] == [(IVAN["id"], GROUP_HINT)] * 2
+    assert not bot.ai_inputs
+    assert bot.db.member_id(GROUP, IVAN["username"]) is None
+
+
+def test_admin_question_cannot_grant_privileges_through_the_model(bot):
+    bot.run(
+        [message("Привет", IVAN), message("@schedule_bot можно ли сделать @ivan админом?", ROOT)],
+        [intent("grant_admin", target="@ivan")],
+    )
+
+    assert not bot.db.is_admin(GROUP, IVAN["id"])
+    assert bot.member_lookups == []
+
+
+def test_ambiguous_malformed_and_failed_ai_requests_do_not_write_signups(bot):
+    bot.run(
+        [message("@schedule_bot запиши меня", IVAN)] * 4,
+        [
+            intent("clarify"),
+            intent("signup", [1, 2], target="self", role="админ"),
+            '{"action":"signup","events":[true],"target":123}',
+            429,
+        ],
+    )
+
+    assert bot.snapshot() == ({}, {})
+    assert "Уточните" in bot.sent[0]["text"]
+    assert "одного собрания" in bot.sent[1]["text"]
+    assert all("Не удалось разобрать" in item["text"] for item in bot.sent[2:])

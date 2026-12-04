@@ -8,8 +8,14 @@ def service(key: str, name: str, day: int, times=("17:30",), roles=("админ"
     return ServiceTemplate(key=key, name=name, day=day, times=tuple(times), roles=tuple(roles), order=order)
 
 
+def settings(*services):
+    return BotConfig(
+        bot_token="token", aitunnel_api_key="key", root_admin_id=42, timezone="Europe/Moscow", services=services,
+    )
+
+
 def test_single_weekly_service_gives_five_weeks_of_occurrences():
-    config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
+    config = settings(service("svc_0", "4.0", 7))
 
     occurrences = next_occurrences(config, today=date(2026, 9, 1))
 
@@ -24,14 +30,7 @@ def test_single_weekly_service_gives_five_weeks_of_occurrences():
 
 
 def test_two_day_template_gives_up_to_ten_occurrences_for_five_weeks():
-    config = BotConfig(
-        bot_token="token",
-        timezone="Europe/Moscow",
-        services=(
-            service("svc_0", "СБ", 6, order=0),
-            service("svc_1", "ВС", 7, times=("11:00", "14:00"), order=1),
-        ),
-    )
+    config = settings(service("svc_0", "СБ", 6), service("svc_1", "ВС", 7, times=("11:00", "14:00"), order=1))
 
     occurrences = next_occurrences(config, today=date(2026, 9, 1))
 
@@ -41,7 +40,7 @@ def test_two_day_template_gives_up_to_ten_occurrences_for_five_weeks():
 
 
 def test_multiple_times_do_not_increase_signup_slots():
-    config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "ВС", 7, times=("11:00", "14:00")),))
+    config = settings(service("svc_0", "ВС", 7, times=("11:00", "14:00")))
 
     occurrences = next_occurrences(config, today=date(2026, 9, 1))
 
@@ -50,7 +49,7 @@ def test_multiple_times_do_not_increase_signup_slots():
 
 
 def test_today_is_included_until_end_of_day():
-    config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
+    config = settings(service("svc_0", "4.0", 7))
 
     occurrences = next_occurrences(config, today=date(2026, 9, 6))
 
@@ -58,7 +57,7 @@ def test_today_is_included_until_end_of_day():
 
 
 def test_schedule_text_marks_free_and_filled_roles():
-    config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
+    config = settings(service("svc_0", "4.0", 7))
     occurrence = next_occurrences(config, today=date(2026, 9, 6))[0]
     text = format_schedule_text(
         [occurrence],
@@ -79,23 +78,22 @@ def test_schedule_text_marks_free_and_filled_roles():
     assert "помощник: свободно" in text
 
 
-def test_schedule_text_places_comment_under_roles_and_escapes_html():
-    config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
+def test_schedule_text_escapes_preacher_names():
+    config = settings(service("svc_0", "4.0", 7))
     occurrences = next_occurrences(config, today=date(2026, 9, 6))[:2]
     text = format_schedule_text(
         occurrences,
         {},
-        {},
-        {(occurrences[0].date_key, occurrences[0].service_key): "принести <чай>"},
+        {(occurrences[0].date_key, occurrences[0].service_key): "Павел & <Иван>"},
     )
 
     first_block, second_block = text.split("\n\n", 1)
-    assert "помощник: свободно\nпринести &lt;чай&gt;" in first_block
-    assert "принести" not in second_block
+    assert "<b>4.0 Павел &amp; &lt;Иван&gt;</b>" in first_block
+    assert "Павел" not in second_block
 
 
 def test_schedule_text_uses_name_when_username_is_missing():
-    config = BotConfig(bot_token="token", timezone="Europe/Moscow", services=(service("svc_0", "4.0", 7),))
+    config = settings(service("svc_0", "4.0", 7))
     occurrence = next_occurrences(config, today=date(2026, 9, 6))[0]
     text = format_schedule_text(
         [occurrence],
@@ -114,14 +112,7 @@ def test_schedule_text_uses_name_when_username_is_missing():
 
 
 def test_schedule_text_groups_multiple_services_by_week():
-    config = BotConfig(
-        bot_token="token",
-        timezone="Europe/Moscow",
-        services=(
-            service("svc_0", "СБ", 6, order=0),
-            service("svc_1", "ВС", 7, order=1),
-        ),
-    )
+    config = settings(service("svc_0", "СБ", 6), service("svc_1", "ВС", 7, order=1))
     occurrences = next_occurrences(config, today=date(2026, 9, 1))[:2]
     text = format_schedule_text(
         occurrences,

@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!config.example.yaml
+!app/
+!app/**
+app/**/__pycache__/
+app/**/*.pyc

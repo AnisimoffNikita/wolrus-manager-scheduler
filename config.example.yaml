@@ -1,8 +1,11 @@
 bot_token: "TOKEN"
-root_admin_id:
-database_path: "bot.sqlite3"
+ai-tunnel-key: "AITUNNEL_API_KEY"
+root_admin_id: 123456789
+sqlite_path: "data/scheduler-ai.sqlite3"
 log_level: "INFO"
 timezone: Europe/Moscow
+ai:
+  model: auto
 
 service:
   - name: "4.0"

@@ -9,7 +9,7 @@
 - сервер Ubuntu/Debian с systemd;
 - на сервере есть `/opt/scheduler-bot/config.yaml` и `/opt/scheduler-bot/data`;
 - `config.yaml` монтируется в контейнер как `/app/config.yaml:ro`;
-- база SQLite хранится на сервере в `/opt/scheduler-bot/data/bot.sqlite3`;
+- новая база SQLite хранится на сервере в `/opt/scheduler-bot/data/scheduler-ai.sqlite3`;
 - Docker-образ собирается локально под Linux-платформу и передается на сервер как `.tar`;
 - systemd запускает контейнер, перезапускает его при падении и поднимает после reboot.
 
@@ -83,28 +83,9 @@ sudo mkdir -p /opt/scheduler-bot/data
 sudo nano /opt/scheduler-bot/config.yaml
 ```
 
-Минимальный пример `config.yaml`:
+Для запуска используйте [пример конфига](config.example.yaml). При переключении возьмите существующие `bot_token`, `ai-tunnel-key`, `root_admin_id`, часовой пояс и шаблоны собраний. Модель задаётся в `ai.model`. Укажите отдельный `sqlite_path` внутри `/app/data`.
 
-```yaml
-bot_token: "telegram-bot-token"
-root_admin_id: 123456789
-database_path: "/app/data/bot.sqlite3"
-log_level: "INFO"
-timezone: Europe/Moscow
-
-service:
-  - name: "4.0"
-    day: 7
-    times:
-      - "17:30"
-    roles:
-      - админ
-      - помощник
-```
-
-`database_path` должен быть именно внутри `/app/data`, потому что эта директория будет смонтирована из `/opt/scheduler-bot/data`. Так база переживет загрузку новой версии образа, рестарт контейнера и перезагрузку сервера.
-
-Если `root_admin_id` пока неизвестен, оставьте его пустым, запустите бота, отправьте ему сообщение в Telegram и посмотрите id в логах. После этого впишите id в `config.yaml` и перезапустите сервис.
+В BotFather разрешите добавление в группы и отключите Privacy Mode. Бот привяжет первую группу, в которую его добавят после запуска. Для группы, в которой бот уже состоит, владелец из `root_admin_id` может установить привязку первым текстовым обращением с упоминанием бота. В подключённой группе администраторы Telegram управляют расписанием и делегируют права. Статус админа Telegram у самого бота помогает надёжно проверять ники через `getChatMember`.
 
 ## 6. Загрузить Docker-образ на сервере
 
@@ -163,7 +144,22 @@ sudo systemctl status scheduler-bot
 sudo reboot
 ```
 
-## 8. Логи и управление
+## 8. Переключение с предыдущей версии
+
+Сохраните прежний образ и базу для отката. На один токен должен приходиться один процесс опроса Telegram. Остановите действующий экземпляр перед переключением, затем очистите меню команд для известных чатов и пользователей. В последнем аргументе укажите путь к прежней базе внутри контейнера.
+
+```bash
+sudo systemctl stop scheduler-bot
+sudo docker run --rm \
+  -v /opt/scheduler-bot/config.yaml:/app/config.yaml:ro \
+  -v /opt/scheduler-bot/data:/app/data:ro \
+  scheduler-bot:latest python -m app.main --clear-legacy-commands /app/data/bot.sqlite3
+sudo systemctl start scheduler-bot
+```
+
+Для проверки добавьте бота в группу, упомяните его и попросите показать расписание. Затем проверьте запись и отмену своей отметки.
+
+## 9. Логи и управление
 
 Смотреть логи в реальном времени:
 
